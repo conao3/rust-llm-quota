@@ -1,4 +1,8 @@
-# llm-quota
+<p align="center"><img src="docs/assets/banner.png" alt="llm-quota: Check your Claude, Codex, and OpenCode Go usage limits from the command line" width="880"></p>
+<p align="center"><strong>Check your Claude, Codex, and OpenCode Go usage limits from the command line</strong></p>
+<p align="center"><a href="https://github.com/conao3/rust-llm-quota/actions/workflows/ci.yml"><img src="https://github.com/conao3/rust-llm-quota/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a> <a href="https://github.com/conao3/rust-llm-quota/releases"><img src="https://img.shields.io/github/v/tag/conao3/rust-llm-quota" alt="Latest tag"></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/conao3/rust-llm-quota" alt="License"></a> <a href="https://github.com/conao3/rust-llm-quota/stargazers"><img src="https://img.shields.io/github/stars/conao3/rust-llm-quota?style=flat" alt="GitHub stars"></a></p>
+<p align="center"><a href="#quick-start">Quick start</a> | <a href="#command-line">Command line</a> | <a href="#output">Output</a> | <a href="#release">Release</a></p>
+<h1>llm-quota</h1>
 
 A CLI tool that fetches usage-limit information for Claude, Codex, and OpenCode Go and prints JSON output.
 
