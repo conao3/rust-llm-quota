@@ -1,0 +1,196 @@
+use std::path::Path;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::process::Command;
+
+use crate::error::{Result, target};
+use crate::process::run_json_line_exchange;
+use crate::providers::{ProviderFetchResult, UsageWindow, window_duration_label};
+use crate::time::unix_seconds_to_iso8601;
+
+pub async fn fetch(
+    binary_path: &Path,
+    timeout: Duration,
+    debug: bool,
+) -> Result<ProviderFetchResult> {
+    let mut command = Command::new(binary_path);
+    command.arg("app-server");
+
+    let requests = vec![
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "clientInfo": {
+                    "name": "llm-quota",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "initialized"
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "account/rateLimits/read",
+            "params": {}
+        })
+        .to_string(),
+    ];
+
+    let label = format!("{} app-server", binary_path.display());
+    let envelope = run_json_line_exchange(command, &requests, timeout, debug, &label, |value| {
+        value.get("id").and_then(Value::as_i64) == Some(2)
+    })
+    .await?;
+
+    parse_rpc_response(&envelope)
+}
+
+fn parse_window(prefix: Option<&str>, slot: &str, raw: &Value) -> Option<UsageWindow> {
+    let obj = raw.as_object()?;
+    let used_percent = obj
+        .get("usedPercent")
+        .or_else(|| obj.get("used_percent"))
+        .and_then(Value::as_f64)?;
+    let window_minutes = obj
+        .get("windowDurationMins")
+        .or_else(|| obj.get("window_minutes"))
+        .and_then(Value::as_i64)?;
+    let duration_label = window_duration_label(window_minutes)?;
+    let resets_at = obj
+        .get("resetsAt")
+        .or_else(|| obj.get("resets_at"))
+        .and_then(Value::as_i64)
+        .filter(|ts| *ts > 0)
+        .map(unix_seconds_to_iso8601);
+
+    let period_type = match prefix {
+        Some(name) => format!("{name}_{slot}_{window_minutes}m"),
+        None => format!("{slot}_{window_minutes}m"),
+    };
+    let label = match prefix {
+        Some(name) => format!("{name} · {duration_label}"),
+        None => duration_label,
+    };
+
+    Some(UsageWindow::from_used(
+        period_type,
+        label,
+        used_percent,
+        None,
+        resets_at,
+    ))
+}
+
+pub fn parse_rpc_response(envelope: &Value) -> Result<ProviderFetchResult> {
+    if let Some(error) = envelope.get("error") {
+        let msg = error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("account/rateLimits/read failed");
+        return Err(target(format!("codex CLI error: {msg}")));
+    }
+
+    let result = envelope
+        .get("result")
+        .ok_or_else(|| target("codex CLI response missing result"))?;
+
+    let rate_limits = result
+        .get("rateLimits")
+        .ok_or_else(|| target("codex CLI response missing rateLimits"))?;
+
+    let plan = rate_limits
+        .get("planType")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+
+    let mut windows = Vec::new();
+    for slot in ["primary", "secondary"] {
+        if let Some(raw) = rate_limits.get(slot)
+            && let Some(window) = parse_window(None, slot, raw)
+        {
+            windows.push(window);
+        }
+    }
+
+    if let Some(by_id) = result.get("rateLimitsByLimitId").and_then(Value::as_object) {
+        for (limit_id, entry) in by_id {
+            if limit_id == "codex" {
+                continue;
+            }
+            let display_prefix = entry
+                .get("limitName")
+                .and_then(Value::as_str)
+                .unwrap_or(limit_id.as_str());
+            for slot in ["primary", "secondary"] {
+                if let Some(raw) = entry.get(slot)
+                    && let Some(window) = parse_window(Some(display_prefix), slot, raw)
+                {
+                    windows.push(window);
+                }
+            }
+        }
+    }
+
+    if windows.is_empty() {
+        return Err(target(
+            "codex CLI returned no rate limit windows (not logged in or no active limits)",
+        ));
+    }
+
+    Ok(ProviderFetchResult {
+        plan,
+        windows,
+        raw: result.clone(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_codex_rate_limits_response() {
+        let sample = json!({
+            "id": 2,
+            "result": {
+                "rateLimits": {
+                    "limitId": "codex",
+                    "primary": {
+                        "usedPercent": 22,
+                        "windowDurationMins": 10080,
+                        "resetsAt": 1796345546
+                    },
+                    "secondary": null,
+                    "planType": "prolite"
+                },
+                "rateLimitsByLimitId": {
+                    "codex": {
+                        "limitId": "codex",
+                        "primary": {
+                            "usedPercent": 22,
+                            "windowDurationMins": 10080,
+                            "resetsAt": 1796345546
+                        }
+                    }
+                }
+            }
+        });
+
+        let parsed = parse_rpc_response(&sample).expect("parse should succeed");
+        assert_eq!(parsed.plan.as_deref(), Some("prolite"));
+        assert_eq!(parsed.windows.len(), 1);
+        assert_eq!(parsed.windows[0].period_type, "primary_10080m");
+        assert_eq!(parsed.windows[0].label, "Weekly");
+        assert_eq!(parsed.windows[0].used_percent, 22.0);
+        assert_eq!(parsed.windows[0].remaining_percent, 78.0);
+        assert!(parsed.windows[0].resets_at.is_some());
+    }
+}

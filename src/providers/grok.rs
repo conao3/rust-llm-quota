@@ -1,0 +1,162 @@
+use std::path::Path;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::process::Command;
+
+use crate::error::{Result, target};
+use crate::process::run_json_line_exchange;
+use crate::providers::{ProviderFetchResult, UsageWindow};
+
+pub async fn fetch(
+    binary_path: &Path,
+    timeout: Duration,
+    debug: bool,
+) -> Result<ProviderFetchResult> {
+    let mut command = Command::new(binary_path);
+    command.args(["agent", "stdio"]);
+
+    let requests = vec![
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": 1,
+                "clientCapabilities": {},
+                "clientInfo": {
+                    "name": "llm-quota",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "_x.ai/billing",
+            "params": {}
+        })
+        .to_string(),
+    ];
+
+    let label = format!("{} agent stdio", binary_path.display());
+    let envelope = run_json_line_exchange(command, &requests, timeout, debug, &label, |value| {
+        value.get("id").and_then(Value::as_i64) == Some(2)
+    })
+    .await?;
+
+    parse_billing_response(&envelope)
+}
+
+pub fn parse_billing_response(envelope: &Value) -> Result<ProviderFetchResult> {
+    if let Some(error) = envelope.get("error") {
+        let msg = error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("_x.ai/billing failed");
+        return Err(target(format!("grok CLI error: {msg}")));
+    }
+
+    let result = envelope
+        .get("result")
+        .ok_or_else(|| target("grok CLI response missing result"))?;
+
+    let plan = result
+        .get("subscription_tier")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+
+    let config = result
+        .get("config")
+        .and_then(Value::as_object)
+        .ok_or_else(|| target("grok CLI billing response missing config"))?;
+
+    let used_percent = config
+        .get("creditUsagePercent")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .ok_or_else(|| target("grok CLI billing response missing creditUsagePercent"))?;
+
+    let period = config
+        .get("currentPeriod")
+        .and_then(Value::as_object)
+        .ok_or_else(|| target("grok CLI billing response missing currentPeriod"))?;
+
+    let period_type = period
+        .get("type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| target("grok CLI billing response missing currentPeriod.type"))?;
+
+    let period_start = period
+        .get("start")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let period_end = period
+        .get("end")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let label = match period_type {
+        "USAGE_PERIOD_TYPE_WEEKLY" => "Weekly",
+        _ => "Current period",
+    };
+
+    let windows = vec![UsageWindow::from_used(
+        period_type.to_string(),
+        label.to_string(),
+        used_percent,
+        period_start,
+        period_end,
+    )];
+
+    Ok(ProviderFetchResult {
+        plan,
+        windows,
+        raw: result.clone(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_grok_billing_response() {
+        let sample = json!({
+            "id": 2,
+            "result": {
+                "subscription_tier": "SuperGrok Heavy",
+                "config": {
+                    "creditUsagePercent": 42.5,
+                    "currentPeriod": {
+                        "type": "USAGE_PERIOD_TYPE_WEEKLY",
+                        "start": "2026-11-25T00:00:00Z",
+                        "end": "2026-12-02T00:00:00Z"
+                    }
+                }
+            }
+        });
+
+        let parsed = parse_billing_response(&sample).expect("parse should succeed");
+        assert_eq!(parsed.plan.as_deref(), Some("SuperGrok Heavy"));
+        assert_eq!(parsed.windows.len(), 1);
+        assert_eq!(parsed.windows[0].label, "Weekly");
+        assert_eq!(parsed.windows[0].used_percent, 42.5);
+        assert_eq!(parsed.windows[0].remaining_percent, 57.5);
+        assert_eq!(
+            parsed.windows[0].period_start.as_deref(),
+            Some("2026-11-25T00:00:00Z")
+        );
+        assert_eq!(
+            parsed.windows[0].resets_at.as_deref(),
+            Some("2026-12-02T00:00:00Z")
+        );
+    }
+}

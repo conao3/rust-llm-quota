@@ -1,265 +1,104 @@
-<p align="center"><img src="docs/assets/banner.png" alt="llm-quota: Check your Claude, Codex, and OpenCode Go usage limits from the command line" width="880"></p>
-<p align="center"><strong>Check your Claude, Codex, and OpenCode Go usage limits from the command line</strong></p>
+<p align="center"><img src="docs/assets/banner.png" alt="llm-quota: Inspect AI subscription usage quotas through official CLI binaries" width="880"></p>
+<p align="center"><strong>Inspect AI subscription usage quotas through official CLI binaries</strong></p>
 <p align="center"><a href="https://github.com/conao3/rust-llm-quota/actions/workflows/ci.yml"><img src="https://github.com/conao3/rust-llm-quota/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a> <a href="https://github.com/conao3/rust-llm-quota/releases"><img src="https://img.shields.io/github/v/tag/conao3/rust-llm-quota" alt="Latest tag"></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/conao3/rust-llm-quota" alt="License"></a> <a href="https://github.com/conao3/rust-llm-quota/stargazers"><img src="https://img.shields.io/github/stars/conao3/rust-llm-quota?style=flat" alt="GitHub stars"></a></p>
-<p align="center"><a href="#quick-start">Quick start</a> | <a href="#command-line">Command line</a> | <a href="#output">Output</a> | <a href="#release">Release</a></p>
+<p align="center"><a href="#quick-start">Quick start</a> | <a href="#providers">Providers</a> | <a href="#command-line">Command line</a> | <a href="#output">Output</a></p>
 <h1>llm-quota</h1>
 
-A CLI tool that fetches usage-limit information for Claude, Codex, and OpenCode Go and prints JSON output.
+A Rust CLI tool that inspects AI subscription usage quotas by invoking official provider CLI binaries (including dotted profile wrappers such as `agy.agent001`, `claude.conao3`, and `codex.agent001`) rather than calling private HTTP endpoints directly.
 
-## Features
+## Providers
 
-- Fetch Claude OAuth usage with `usage get-claude-usage`
-- Fetch Codex usage with `usage get-codex-usage`
-- Fetch OpenCode Go usage with `usage get-opencode-usage`
-- Print the raw API response under `Usage` and a normalized window summary under `Summary`
-
-## Requirements
-
-- Nix available in your environment
-- Use `nix develop` for local Rust development tasks
+| Provider | Official CLI mechanism | Auto-discovered binary names |
+|---|---|---|
+| `antigravity` | `<bin> -p /usage` | `agy`, `agy.*` |
+| `claude` | `<bin> --input-format stream-json --output-format stream-json --verbose --no-session-persistence --setting-sources ""` (`control_request`: `initialize`, `get_usage`) | `claude`, `claude.*` |
+| `codex` | `<bin> app-server` (JSON-RPC: `initialize`, `initialized`, `account/rateLimits/read`) | `codex`, `codex.*` |
+| `grok` | `<bin> agent stdio` (ACP: `initialize`, `_x.ai/billing`) | `grok`, `grok.*` |
 
 ## Quick start
 
 ```bash
-# Show CLI help
-nix run .#default -- help
+# List discovered official CLIs and wrappers in PATH
+llm-quota provider list-binaries
 
-# Fetch Claude usage
-nix run .#default -- usage get-claude-usage
+# Fetch quota across all discovered CLIs in parallel
+llm-quota usage list-usages
 
-# Fetch Codex usage
-nix run .#default -- usage get-codex-usage
+# Fetch a single provider (auto-selects `agy` or a single `agy.*` wrapper)
+llm-quota usage get-antigravity-usage
 
-# Print only the percentage left in the seven-day window
-nix run .#default -- usage get-claude-usage | jq -r .Summary.SevenDay.PercentLeft
+# Specify any custom binary name or absolute path (e.g. agt.agent001)
+llm-quota usage get-antigravity-usage --binary agt.agent001
+llm-quota usage list-usages --binaries antigravity:agt.agent001 claude.conao3 codex.agent001
 ```
 
 ## Command line
 
 Commands follow the AWS CLI grammar: `llm-quota [global options] <command> <subcommand> [--parameter value ...]`.
 
-- Global options: `--output json|text|table` (default `json`), `--debug` (prints the credential source and the raw response body to stderr), `--version`.
-- `help` works at every level: `llm-quota help`, `llm-quota usage help`, `llm-quota usage get-claude-usage help`.
-- The usage subcommands take no parameters; credentials and endpoints come from the environment variables below.
+- Global options: `--output json|text|table` (default `json`), `--debug`, `--version`.
+- `help` works at every level: `llm-quota help`, `llm-quota usage help`, `llm-quota usage get-antigravity-usage help`.
+- Subcommands:
+  - `provider list-binaries [--providers <provider> ...]`
+  - `usage get-antigravity-usage [--binary <name-or-path>] [--timeout-secs <n>]`
+  - `usage get-claude-usage [--binary <name-or-path>] [--timeout-secs <n>]`
+  - `usage get-codex-usage [--binary <name-or-path>] [--timeout-secs <n>]`
+  - `usage get-grok-usage [--binary <name-or-path>] [--timeout-secs <n>]`
+  - `usage list-usages [--providers <provider> ...] [--binaries <spec> ...] [--timeout-secs <n>] [--include-raw | --no-include-raw]`
 
-## Authentication resolution order
+### Binary resolution order
 
-### Claude
+For `get-*-usage`:
 
-1. `ANTHROPIC_OAUTH_API_KEY`
-2. `$CLAUDE_CONFIG_DIR/.credentials.json` field `claudeAiOauth.accessToken`
-3. `~/.claude/.credentials.json` field `claudeAiOauth.accessToken`
+1. `--binary <name-or-path>` (accepts any executable name in `PATH` or an explicit path)
+2. Environment variable override:
+   - `LLM_QUOTA_AGY_BIN`
+   - `LLM_QUOTA_CLAUDE_BIN`
+   - `LLM_QUOTA_CODEX_BIN`
+   - `LLM_QUOTA_GROK_BIN`
+3. Exact base binary in `PATH` (`agy`, `claude`, `codex`, `grok`)
+4. A single dotted wrapper in `PATH` (`agy.*`, `claude.*`, `codex.*`, `grok.*`). If multiple wrappers exist without the base binary, `llm-quota` lists them and exits with code `255`.
 
-Optional settings
+For `list-usages --binaries`:
 
-- `ANTHROPIC_BASE_URL`
-- Default is `https://api.anthropic.com`
-
-Example
-
-```bash
-ANTHROPIC_OAUTH_API_KEY=your_token \
-  nix run .#default -- usage get-claude-usage
-```
-
-### Codex
-
-1. `OPENAI_OAUTH_API_KEY` plus `OPENAI_ACCOUNT_ID` or `CHATGPT_ACCOUNT_ID`
-2. `~/.codex/auth.json` fields `tokens.access_token` and `tokens.account_id`
-
-Optional settings
-
-- `CHATGPT_BASE_URL`
-- Default is `https://chatgpt.com`
-
-Example
-
-```bash
-OPENAI_OAUTH_API_KEY=your_token \
-OPENAI_ACCOUNT_ID=your_account_id \
-  nix run .#default -- usage get-codex-usage
-```
-
-### OpenCode Go
-
-`usage get-opencode-usage` reads the OpenCode Console sign-in (`opencode auth login opencode`) from the OpenCode database and asks the Console for the Go usage of that sign-in's workspace. It finds the database the way OpenCode does, so one call reads the account of the environment it runs in:
-
-1. `OPENCODE_DB` (an absolute path, or a file name in the data directory)
-2. `opencode.db` in `$XDG_DATA_HOME/opencode` (`~/.local/share/opencode`)
-
-The database is only read. When the stored access token has expired, run `opencode` once for that account so that OpenCode refreshes it.
-
-Example
-
-```bash
-OPENCODE_DB=/path/to/opencode.db \
-  nix run .#default -- usage get-opencode-usage | jq .Summary
-```
-
-`Summary` has `FiveHour`, `Week`, and `Month`, each with `ResetsAt`, `PercentLeft`, `UsedUsd`, and `LimitUsd`. `ResetsAt` is `null` while the window has not started.
+- Names matching `<base>` or `<base>.*` infer their provider automatically.
+- Arbitrary names (such as `agt.agent001`) can be prefixed with `<provider>:<binary>`, e.g. `antigravity:agt.agent001`.
 
 ## Output
 
-Output keys are PascalCase. The raw API response is returned under `Usage` with its keys converted to PascalCase (`rate_limit.primary_window` becomes `RateLimit.PrimaryWindow`).
-
-- `Usage`: raw API response
-- `Summary`: normalized window summary
-
-Errors are printed to stderr as `error: <message>`; for a non-success HTTP response the message contains the status and the response body.
-
-### Example output for `get-claude-usage` (redacted)
+All JSON keys use PascalCase:
 
 ```json
 {
-  "Usage": {
-    "FiveHour": {
-      "Utilization": 4.0,
-      "ResetsAt": "<redacted-timestamp>"
-    },
-    "SevenDay": {
-      "Utilization": 0.0,
-      "ResetsAt": "<redacted-timestamp>"
-    },
-    "SevenDaySonnet": {
-      "Utilization": 0.0,
-      "ResetsAt": "<redacted-timestamp>"
-    },
-    "ExtraUsage": {
-      "IsEnabled": false,
-      "MonthlyLimit": null,
-      "UsedCredits": null,
-      "Utilization": null
+  "Provider": "antigravity",
+  "Binary": "agy.agent001",
+  "BinaryPath": "/etc/profiles/per-user/conao/bin/agy.agent001",
+  "ObservedAt": "2026-12-01T00:36:30Z",
+  "Windows": [
+    {
+      "PeriodType": "gemini_weekly",
+      "Label": "Gemini · Weekly",
+      "UsedPercent": 8.0,
+      "RemainingPercent": 92.0,
+      "ResetsAt": "2026-12-06T15:25:30Z"
     }
-  },
-  "Summary": {
-    "FiveHour": {
-      "ResetsAt": "<redacted-timestamp>",
-      "PercentLeft": 96.0
-    },
-    "SevenDay": {
-      "ResetsAt": "<redacted-timestamp>",
-      "PercentLeft": 100.0
-    },
-    "SevenDaySonnet": {
-      "ResetsAt": "<redacted-timestamp>",
-      "PercentLeft": 100.0
-    }
+  ],
+  "Raw": {
+    "Rows": []
   }
 }
 ```
 
-### Example output for `get-codex-usage` (redacted)
-
-```json
-{
-  "Usage": {
-    "AccountId": "<redacted-account-id>",
-    "PlanType": "plus",
-    "RateLimit": {
-      "Allowed": true,
-      "LimitReached": false,
-      "PrimaryWindow": {
-        "LimitWindowSeconds": 18000,
-        "ResetAfterSeconds": 4266,
-        "ResetAt": "<redacted-unix-timestamp>",
-        "UsedPercent": 96
-      },
-      "SecondaryWindow": {
-        "LimitWindowSeconds": 604800,
-        "ResetAfterSeconds": 517980,
-        "ResetAt": "<redacted-unix-timestamp>",
-        "UsedPercent": 84
-      }
-    }
-  },
-  "Summary": {
-    "FiveHour": {
-      "LimitWindowSeconds": 18000,
-      "ResetAfterSeconds": 4266,
-      "ResetAt": "<redacted-unix-timestamp>",
-      "UsedPercent": 96
-    },
-    "SevenDay": {
-      "LimitWindowSeconds": 604800,
-      "ResetAfterSeconds": 517980,
-      "ResetAt": "<redacted-unix-timestamp>",
-      "UsedPercent": 84
-    }
-  }
-}
-```
-
-Summary fields
-
-For `get-claude-usage`
-
-- `FiveHour`, `SevenDay`, `SevenDaySonnet`, each with `ResetsAt` and `PercentLeft` (100 minus the utilization)
-
-For `get-codex-usage`
-
-- `FiveHour` from `Usage.RateLimit.PrimaryWindow`
-- `SevenDay` from `Usage.RateLimit.SecondaryWindow`
-
-## OpenTelemetry
-
-Set `OTEL_EXPORTER_OTLP_ENDPOINT` to enable OTLP trace export. When unset, tracing is disabled with zero overhead.
-
-| Variable | Description |
-|---|---|
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | OTLP endpoint (required to enable tracing) |
-| `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf` for HTTP or `grpc` for gRPC (default: `grpc`) |
-| `OTEL_EXPORTER_OTLP_HEADERS` | Auth headers (e.g. `Authorization=Basic ...`) |
-
-Trace structure per command:
-
-- `run_claude` (`get-claude-usage`) / `run_codex` (`get-codex-usage`) (root span)
-  - `resolve_auth` (child span)
-  - `http_request` (child span) with `http.request.method`, `url.full`, `http.response.status_code` attributes and `http.response.body` event containing the raw API response
-  - `output` event containing the final JSON output
-
-### Grafana Cloud
-
-```bash
-OTEL_EXPORTER_OTLP_ENDPOINT=https://otlp-gateway-prod-<region>.grafana.net/otlp \
-OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf \
-OTEL_EXPORTER_OTLP_HEADERS="Authorization=Basic <base64(instanceID:apiToken)>" \
-  nix run .#default -- usage get-claude-usage
-```
-
-### Jaeger (local)
-
-```bash
-docker run -d -p 16686:16686 -p 4317:4317 jaegertracing/all-in-one:latest
-
-OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317 \
-  nix run .#default -- usage get-claude-usage
-```
-
-## Exit codes
+### Exit codes
 
 - `0`: success
-- `252`: invalid command or parameter
-- `254`: the API request failed, returned a non-success HTTP status, or returned a body that is not JSON
-- `255`: missing or invalid credentials, or another runtime error
+- `252`: invalid command grammar or parameter
+- `254`: target CLI failed, timed out, or returned an error/unparseable response
+- `255`: binary not found or other local failure
 
-## Development checks
-
-```bash
-nix develop -c cargo fmt -- --check
-nix develop -c cargo clippy --all-targets --all-features -- -D warnings
-nix develop -c cargo test
-```
-
-## Package verification
+## Development
 
 ```bash
+nix develop --command make check
 ./scripts/verify-package.sh
 ```
-
-## Release
-
-```bash
-gh workflow run release.yml --ref main -f version_bump=patch
-```
-
-The `Release` workflow bumps the version, verifies the crate, pushes the version commit and the `v<version>` tag, publishes the crate to crates.io with trusted publishing, builds the binaries, and creates the GitHub Release with them. Choose `minor` or `major` for a larger bump.

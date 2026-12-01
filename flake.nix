@@ -64,19 +64,15 @@
 
           packages.default = pkgs.rustPlatform.buildRustPackage {
             pname = "llm-quota";
-            version = "0.1.0";
+            version = "0.1.2";
             src = ./.;
             cargoLock.lockFile = ./Cargo.lock;
-            nativeBuildInputs = [ pkgs.pkg-config ];
-            buildInputs = [
-              pkgs.aws-lc
-              pkgs.sqlite
-            ];
+            meta.mainProgram = "llm-quota";
           };
 
           apps.default = {
             type = "app";
-            meta.description = "Print the Claude and Codex subscription usage limits";
+            meta.description = "Inspect AI subscription usage quotas through official CLI binaries";
             program = "${pkgs.lib.getExe' self'.packages.default "llm-quota"}";
           };
 

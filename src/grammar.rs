@@ -4,19 +4,6 @@ use clap::{Arg, Command, builder::ValueRange};
 
 use crate::error::{Result, parameter};
 
-pub fn pascal_case(kebab: &str) -> String {
-    kebab
-        .split('-')
-        .map(|word| {
-            let mut chars = word.chars();
-            match chars.next() {
-                Some(first) => first.to_uppercase().chain(chars).collect(),
-                None => String::new(),
-            }
-        })
-        .collect()
-}
-
 fn expand_file_value(token: &str) -> Result<String> {
     let (prefix, value) = match token.split_once('=') {
         Some((name, value)) if name.starts_with("--") => (format!("{name}="), value),
@@ -102,15 +89,4 @@ pub fn prepare(root: &Command, raw: Vec<OsString>) -> Result<Vec<String>> {
         index += 1;
     }
     Ok(argv)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pascal_case_joins_kebab_words() {
-        assert_eq!(pascal_case("manifest-file"), "ManifestFile");
-        assert_eq!(pascal_case("cc"), "Cc");
-    }
 }
