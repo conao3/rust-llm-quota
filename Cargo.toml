@@ -1,6 +1,6 @@
 [package]
 name = "llm-quota"
-version = "0.1.2"
+version = "1.0.0"
 edition = "2024"
 description = "CLI tool to inspect AI subscription usage quotas through official CLI binaries"
 license = "Apache-2.0"
