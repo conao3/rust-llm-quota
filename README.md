@@ -10,7 +10,7 @@ A Rust CLI tool that inspects AI subscription usage quotas by invoking official 
 
 | Provider | Official CLI mechanism | Auto-discovered binary names |
 |---|---|---|
-| `antigravity` | `<bin> -p /usage` | `agy`, `agy.*` |
+| `antigravity` | `<bin> usage --json` | `agy`, `agy.*` |
 | `claude` | `<bin> --input-format stream-json --output-format stream-json --verbose --no-session-persistence --setting-sources ""` (`control_request`: `initialize`, `get_usage`) | `claude`, `claude.*` |
 | `codex` | `<bin> app-server` (JSON-RPC: `initialize`, `initialized`, `account/rateLimits/read`) | `codex`, `codex.*` |
 | `grok` | `<bin> agent stdio` (ACP: `initialize`, `_x.ai/billing`) | `grok`, `grok.*` |
@@ -84,7 +84,7 @@ All JSON keys use PascalCase:
     }
   ],
   "Raw": {
-    "Rows": []
+    "Groups": []
   }
 }
 ```

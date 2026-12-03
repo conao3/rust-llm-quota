@@ -29,8 +29,11 @@ done
 echo "[4/5] check custom binary name (agt.agent001) with stub executable"
 cat > "$EMPTY_BIN/agt.agent001" <<'EOF'
 #!/bin/sh
-printf 'Gemini Models\tWeekly Limit Remaining\t92%%\t2026-12-06T15:25:30Z\n'
-printf 'Gemini Models\tFive Hour Limit Remaining\t99%%\t2026-12-01T01:31:18Z\n'
+if [ "$1" != "usage" ] || [ "$2" != "--json" ]; then
+  echo "unexpected args: $*" >&2
+  exit 1
+fi
+printf '%s\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.92,"reset_time":"2026-12-06T15:25:30Z"},{"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.99,"reset_time":"2026-12-01T01:31:18Z"}]}]}}}'
 EOF
 chmod +x "$EMPTY_BIN/agt.agent001"
 

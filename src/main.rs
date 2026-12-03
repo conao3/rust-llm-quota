@@ -70,7 +70,7 @@ enum ProviderCommand {
 #[derive(Subcommand)]
 #[allow(clippy::enum_variant_names)]
 enum UsageCommand {
-    /// Fetch Antigravity usage quota via `agy -p /usage`
+    /// Fetch Antigravity usage quota via `agy usage --json`
     #[command(
         name = "get-antigravity-usage",
         after_help = "\

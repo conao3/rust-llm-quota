@@ -2,7 +2,7 @@ use std::env;
 use std::path::Path;
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::process::Command;
 
 use crate::error::{Result, target};
@@ -16,7 +16,7 @@ pub async fn fetch(
 ) -> Result<ProviderFetchResult> {
     let mut command = Command::new(binary_path);
     command
-        .args(["-p", "/usage"])
+        .args(["usage", "--json"])
         .env("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
 
     for (key, _) in env::vars_os() {
@@ -25,15 +25,9 @@ pub async fn fetch(
         }
     }
 
-    let label = format!("{} -p /usage", binary_path.display());
+    let label = format!("{} usage --json", binary_path.display());
     let stdout = run_command_stdout(command, timeout, debug, &label).await?;
-    let (windows, rows) = parse_usage_output(&stdout)?;
-
-    Ok(ProviderFetchResult {
-        plan: None,
-        windows,
-        raw: json!({ "rows": rows }),
-    })
+    parse_usage_json(&stdout)
 }
 
 fn slugify(value: &str) -> String {
@@ -59,120 +53,285 @@ fn family_info(group: &str) -> (String, String) {
     }
 }
 
-fn window_info(label: &str) -> Option<(&'static str, &'static str)> {
-    match label {
-        "Weekly Limit Remaining" => Some(("weekly", "Weekly")),
-        "Five Hour Limit Remaining" => Some(("5h", "5-hour")),
-        _ => None,
+fn window_info(
+    window: Option<&str>,
+    name: Option<&str>,
+    id: Option<&str>,
+) -> Option<(String, String)> {
+    match window {
+        Some("weekly") => return Some(("weekly".to_string(), "Weekly".to_string())),
+        Some("5h") => return Some(("5h".to_string(), "5-hour".to_string())),
+        _ => {}
     }
+
+    match name {
+        Some("Weekly Limit Remaining") => {
+            return Some(("weekly".to_string(), "Weekly".to_string()));
+        }
+        Some("Five Hour Limit Remaining") => return Some(("5h".to_string(), "5-hour".to_string())),
+        _ => {}
+    }
+
+    if let Some(raw) = window.or(name).or(id) {
+        let slug = slugify(raw);
+        if !slug.is_empty() {
+            let label = name.unwrap_or(raw).to_string();
+            return Some((slug, label));
+        }
+    }
+
+    None
 }
 
-pub fn parse_usage_output(stdout: &str) -> Result<(Vec<UsageWindow>, Vec<Value>)> {
+fn non_empty_str<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+pub fn parse_usage_json(stdout: &str) -> Result<ProviderFetchResult> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return Err(target("antigravity CLI returned empty output"));
+    }
+
+    let envelope: Value = serde_json::from_str(trimmed)
+        .map_err(|error| target(format!("antigravity CLI returned invalid JSON: {error}")))?;
+
+    if let Some(status) = envelope.get("status").and_then(Value::as_str)
+        && status != "SUCCESS"
+    {
+        let detail = envelope
+            .get("error")
+            .and_then(|err| {
+                err.as_str()
+                    .or_else(|| err.get("message").and_then(Value::as_str))
+            })
+            .or_else(|| non_empty_str(&envelope, "response"))
+            .unwrap_or("usage command failed");
+        return Err(target(format!(
+            "antigravity CLI error ({status}): {detail}"
+        )));
+    }
+
+    let data = envelope
+        .pointer("/command/data")
+        .ok_or_else(|| target("antigravity CLI JSON missing command.data"))?;
+
+    let groups = data
+        .get("groups")
+        .and_then(Value::as_array)
+        .ok_or_else(|| target("antigravity CLI JSON missing command.data.groups"))?;
+
     let mut windows = Vec::new();
-    let mut rows = Vec::new();
 
-    for line in stdout.lines() {
-        let line = line.trim_end_matches('\r');
-        let cols: Vec<&str> = line.split('\t').collect();
-        if cols.len() != 4 {
-            continue;
-        }
-        let group = cols[0].trim();
-        let window_label = cols[1].trim();
-        let remaining_str = cols[2].trim();
-        let reset_str = cols[3].trim();
-
-        let Some(remaining_num) = remaining_str.strip_suffix('%') else {
+    for group in groups {
+        let Some(group_name) = non_empty_str(group, "name") else {
             continue;
         };
-        let Ok(remaining) = remaining_num.parse::<f64>() else {
+        let Some(buckets) = group.get("buckets").and_then(Value::as_array) else {
             continue;
         };
-        if !remaining.is_finite() || !(0.0..=100.0).contains(&remaining) {
-            continue;
-        }
+        let (family_slug, family_label) = family_info(group_name);
 
-        let (family_slug, family_label) = family_info(group);
-        let (window_slug, window_short) = match window_info(window_label) {
-            Some((slug, short)) => (slug.to_string(), short.to_string()),
-            None => (slugify(window_label), window_label.to_string()),
-        };
+        for bucket in buckets {
+            let window_key = non_empty_str(bucket, "window");
+            let bucket_name = non_empty_str(bucket, "name");
+            let bucket_id = non_empty_str(bucket, "id");
+            let Some((window_slug, window_short)) = window_info(window_key, bucket_name, bucket_id)
+            else {
+                continue;
+            };
 
-        let resets_at = if reset_str.is_empty() || reset_str == "1970-01-01T00:00:00Z" {
-            None
-        } else {
-            Some(reset_str.to_string())
-        };
+            let remaining_fraction = match bucket.get("remaining_fraction") {
+                Some(value) => {
+                    let Some(fraction) = value.as_f64() else {
+                        continue;
+                    };
+                    if !fraction.is_finite() || !(0.0..=1.0).contains(&fraction) {
+                        continue;
+                    }
+                    fraction
+                }
+                None => 0.0,
+            };
 
-        let period_type = format!("{family_slug}_{window_slug}");
-        let label = format!("{family_label} · {window_short}");
+            let resets_at = non_empty_str(bucket, "reset_time")
+                .filter(|reset| *reset != "1970-01-01T00:00:00Z")
+                .map(str::to_string);
 
-        rows.push(json!({
-            "group": group,
-            "window": window_label,
-            "remaining_percent": remaining,
-            "resets_at": reset_str,
-        }));
+            let period_type = format!("{family_slug}_{window_slug}");
+            let label = format!("{family_label} · {window_short}");
+            let remaining_percent = remaining_fraction * 100.0;
 
-        if let Some(existing) = windows
-            .iter_mut()
-            .find(|w: &&mut UsageWindow| w.period_type == period_type)
-        {
-            *existing = UsageWindow::from_remaining(period_type, label, remaining, None, resets_at);
-        } else {
-            windows.push(UsageWindow::from_remaining(
-                period_type,
-                label,
-                remaining,
-                None,
-                resets_at,
-            ));
+            if let Some(existing) = windows
+                .iter_mut()
+                .find(|w: &&mut UsageWindow| w.period_type == period_type)
+            {
+                *existing = UsageWindow::from_remaining(
+                    period_type,
+                    label,
+                    remaining_percent,
+                    None,
+                    resets_at,
+                );
+            } else {
+                windows.push(UsageWindow::from_remaining(
+                    period_type,
+                    label,
+                    remaining_percent,
+                    None,
+                    resets_at,
+                ));
+            }
         }
     }
 
     if windows.is_empty() {
-        let preview = stdout.trim();
-        return Err(target(if preview.is_empty() {
-            "antigravity CLI returned no quota rows".to_string()
-        } else {
-            format!("antigravity CLI returned no parseable quota rows: {preview}")
-        }));
+        return Err(target("antigravity CLI returned no quota buckets"));
     }
 
-    Ok((windows, rows))
+    Ok(ProviderFetchResult {
+        plan: None,
+        windows,
+        raw: data.clone(),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
-    fn parses_tab_delimited_usage_output() {
-        let sample = "\
-Gemini Models\tWeekly Limit Remaining\t92%\t2026-12-06T15:25:30Z\n\
-Gemini Models\tFive Hour Limit Remaining\t99%\t2026-12-01T01:31:18Z\n\
-Claude and GPT models\tWeekly Limit Remaining\t100%\t1970-01-01T00:00:00Z\n\
-Claude and GPT models\tFive Hour Limit Remaining\t100%\t1970-01-01T00:00:00Z\n";
+    fn parses_usage_json_output() {
+        let sample = json!({
+            "conversation_id": "",
+            "status": "SUCCESS",
+            "response": "Gemini Models\tWeekly Limit Remaining\t86%\t2026-12-08T06:04:58Z\n",
+            "duration_seconds": 0,
+            "num_turns": 0,
+            "command": {
+                "name": "usage",
+                "data": {
+                    "description": "Within each group, models share a weekly limit and a 5-hour limit.",
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {
+                                    "id": "gemini-weekly",
+                                    "name": "Weekly Limit Remaining",
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.859574556350708,
+                                    "reset_time": "2026-12-08T06:04:58Z"
+                                },
+                                {
+                                    "id": "gemini-5h",
+                                    "name": "Five Hour Limit Remaining",
+                                    "window": "5h",
+                                    "remaining_fraction": 0.9987068772315979,
+                                    "reset_time": "2026-12-03T04:35:31Z"
+                                }
+                            ]
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "buckets": [
+                                {
+                                    "id": "3p-weekly",
+                                    "name": "Weekly Limit Remaining",
+                                    "window": "weekly",
+                                    "remaining_fraction": 1,
+                                    "reset_time": "1970-01-01T00:00:00Z"
+                                },
+                                {
+                                    "id": "3p-5h",
+                                    "name": "Five Hour Limit Remaining",
+                                    "window": "5h",
+                                    "remaining_fraction": 1,
+                                    "reset_time": "1970-01-01T00:00:00Z"
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        })
+        .to_string();
 
-        let (windows, rows) = parse_usage_output(sample).expect("parse should succeed");
-        assert_eq!(rows.len(), 4);
-        assert_eq!(windows.len(), 4);
-        assert_eq!(windows[0].period_type, "gemini_weekly");
-        assert_eq!(windows[0].label, "Gemini · Weekly");
-        assert_eq!(windows[0].used_percent, 8.0);
-        assert_eq!(windows[0].remaining_percent, 92.0);
+        let parsed = parse_usage_json(&sample).expect("parse should succeed");
+        assert_eq!(parsed.plan, None);
+        assert_eq!(parsed.windows.len(), 4);
+        assert_eq!(parsed.windows[0].period_type, "gemini_weekly");
+        assert_eq!(parsed.windows[0].label, "Gemini · Weekly");
+        assert_eq!(parsed.windows[0].remaining_percent, 85.96);
+        assert_eq!(parsed.windows[0].used_percent, 14.04);
         assert_eq!(
-            windows[0].resets_at.as_deref(),
-            Some("2026-12-06T15:25:30Z")
+            parsed.windows[0].resets_at.as_deref(),
+            Some("2026-12-08T06:04:58Z")
         );
-        assert_eq!(windows[2].period_type, "claude_gpt_weekly");
-        assert_eq!(windows[2].used_percent, 0.0);
-        assert_eq!(windows[2].resets_at, None);
+        assert_eq!(parsed.windows[1].period_type, "gemini_5h");
+        assert_eq!(parsed.windows[1].label, "Gemini · 5-hour");
+        assert_eq!(parsed.windows[1].remaining_percent, 99.87);
+        assert_eq!(parsed.windows[1].used_percent, 0.13);
+        assert_eq!(parsed.windows[2].period_type, "claude_gpt_weekly");
+        assert_eq!(parsed.windows[2].label, "Claude & GPT · Weekly");
+        assert_eq!(parsed.windows[2].used_percent, 0.0);
+        assert_eq!(parsed.windows[2].remaining_percent, 100.0);
+        assert_eq!(parsed.windows[2].resets_at, None);
+        assert!(parsed.raw.get("groups").is_some());
+    }
+
+    #[test]
+    fn treats_omitted_remaining_fraction_as_exhausted() {
+        let sample = json!({
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {
+                                    "id": "gemini-5h",
+                                    "name": "Five Hour Limit Remaining",
+                                    "window": "5h",
+                                    "reset_time": "2026-12-03T04:35:31Z"
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        })
+        .to_string();
+
+        let parsed = parse_usage_json(&sample).expect("parse should succeed");
+        assert_eq!(parsed.windows.len(), 1);
+        assert_eq!(parsed.windows[0].remaining_percent, 0.0);
+        assert_eq!(parsed.windows[0].used_percent, 100.0);
+    }
+
+    #[test]
+    fn rejects_error_status() {
+        let sample = json!({
+            "status": "ERROR",
+            "error": "not signed in"
+        })
+        .to_string();
+
+        let err = parse_usage_json(&sample).expect_err("error status should fail");
+        assert_eq!(err.exit_code(), 254);
+        assert!(err.message().contains("not signed in"));
     }
 
     #[test]
     fn rejects_empty_output() {
-        let err = parse_usage_output("").expect_err("empty output should fail");
+        let err = parse_usage_json("").expect_err("empty output should fail");
         assert_eq!(err.exit_code(), 254);
     }
 }
