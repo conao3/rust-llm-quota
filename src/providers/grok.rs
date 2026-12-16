@@ -43,6 +43,7 @@ pub async fn fetch(
     let label = format!("{} agent stdio", binary_path.display());
     let envelope = run_json_line_exchange(command, &requests, timeout, debug, &label, |value| {
         value.get("id").and_then(Value::as_i64) == Some(2)
+            && (value.get("result").is_some() || value.get("error").is_some())
     })
     .await?;
 
@@ -50,12 +51,8 @@ pub async fn fetch(
 }
 
 pub fn parse_billing_response(envelope: &Value) -> Result<ProviderFetchResult> {
-    if let Some(error) = envelope.get("error") {
-        let msg = error
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("_x.ai/billing failed");
-        return Err(target(format!("grok CLI error: {msg}")));
+    if envelope.get("error").is_some_and(|value| !value.is_null()) {
+        return Err(target("grok CLI rejected _x.ai/billing"));
     }
 
     let result = envelope

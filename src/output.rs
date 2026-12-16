@@ -14,6 +14,17 @@ pub enum OutputFormat {
 pub struct Response {
     pub value: Value,
     pub text: Option<String>,
+    pub exit_code: i32,
+}
+
+impl Response {
+    pub fn success(value: Value) -> Self {
+        Self {
+            value,
+            text: None,
+            exit_code: 0,
+        }
+    }
 }
 
 pub fn render(title: &str, response: Response, format: OutputFormat) -> Result<String> {

@@ -6,17 +6,20 @@ mod process;
 mod providers;
 mod time;
 
-use std::time::Duration;
+use std::io::{self, Write};
+use std::path::Path;
+use std::time::{Duration, Instant};
 
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 use serde::Serialize;
 use serde_json::{Value, to_value};
 use tokio::task::JoinSet;
 
 use crate::discovery::{
-    DiscoveredBinary, discover_binaries, parse_binary_spec, path_dirs, resolve_single_binary,
+    DiscoveredBinary, discover_binaries, parse_binary_spec, path_dirs, resolve_explicit_in_paths,
+    resolve_single_binary,
 };
-use crate::error::{Result, other, parameter};
+use crate::error::{Error, Result, other, parameter};
 use crate::output::{OutputFormat, Response};
 use crate::providers::{Provider, UsageWindow, fetch_quota};
 use crate::time::now_iso8601;
@@ -39,7 +42,7 @@ struct Cli {
         default_value_t = OutputFormat::Json
     )]
     output: OutputFormat,
-    /// Print subprocess commands and raw responses to stderr
+    /// Print subprocess diagnostics to stderr without provider payloads
     #[arg(long, global = true, help_heading = "Global Options")]
     debug: bool,
     #[command(subcommand)]
@@ -77,14 +80,7 @@ enum UsageCommand {
 Environment Variables:
   LLM_QUOTA_AGY_BIN  Binary name or path (overrides PATH discovery)"
     )]
-    GetAntigravityUsage {
-        /// Binary name in PATH or path to the executable (e.g. agy.agent001, agt.agent001)
-        #[arg(long)]
-        binary: Option<String>,
-        /// Timeout in seconds
-        #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECS)]
-        timeout_secs: u64,
-    },
+    GetAntigravityUsage(SingleUsageArgs),
     /// Fetch Claude Code usage quota via `claude` stream-json control request
     #[command(
         name = "get-claude-usage",
@@ -92,14 +88,7 @@ Environment Variables:
 Environment Variables:
   LLM_QUOTA_CLAUDE_BIN  Binary name or path (overrides PATH discovery)"
     )]
-    GetClaudeUsage {
-        /// Binary name in PATH or path to the executable (e.g. claude.conao3)
-        #[arg(long)]
-        binary: Option<String>,
-        /// Timeout in seconds
-        #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECS)]
-        timeout_secs: u64,
-    },
+    GetClaudeUsage(SingleUsageArgs),
     /// Fetch Codex usage quota via `codex app-server` JSON-RPC
     #[command(
         name = "get-codex-usage",
@@ -107,14 +96,7 @@ Environment Variables:
 Environment Variables:
   LLM_QUOTA_CODEX_BIN  Binary name or path (overrides PATH discovery)"
     )]
-    GetCodexUsage {
-        /// Binary name in PATH or path to the executable (e.g. codex.agent001)
-        #[arg(long)]
-        binary: Option<String>,
-        /// Timeout in seconds
-        #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECS)]
-        timeout_secs: u64,
-    },
+    GetCodexUsage(SingleUsageArgs),
     /// Fetch Grok usage quota via `grok agent stdio` ACP `_x.ai/billing`
     #[command(
         name = "get-grok-usage",
@@ -122,14 +104,7 @@ Environment Variables:
 Environment Variables:
   LLM_QUOTA_GROK_BIN  Binary name or path (overrides PATH discovery)"
     )]
-    GetGrokUsage {
-        /// Binary name in PATH or path to the executable
-        #[arg(long)]
-        binary: Option<String>,
-        /// Timeout in seconds
-        #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECS)]
-        timeout_secs: u64,
-    },
+    GetGrokUsage(SingleUsageArgs),
     /// Fetch usage quotas across all discovered or specified CLI binaries in parallel
     #[command(name = "list-usages")]
     ListUsages {
@@ -148,7 +123,23 @@ Environment Variables:
         /// Exclude raw provider payloads in each result entry
         #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "include_raw")]
         no_include_raw: bool,
+        /// Exit nonzero if any binary fails or no targets match, after printing the report
+        #[arg(long)]
+        strict: bool,
     },
+}
+
+#[derive(Args)]
+struct SingleUsageArgs {
+    /// Binary name in PATH or path to the executable
+    #[arg(long)]
+    binary: Option<String>,
+    /// Timeout in seconds
+    #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECS)]
+    timeout_secs: u64,
+    /// Exclude raw provider payloads from the report
+    #[arg(long)]
+    no_include_raw: bool,
 }
 
 #[derive(Serialize)]
@@ -162,7 +153,8 @@ struct ListBinariesOutput {
 struct ListUsageEntry {
     provider: String,
     binary: String,
-    binary_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    binary_path: Option<String>,
     status: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     plan: Option<String>,
@@ -172,6 +164,24 @@ struct ListUsageEntry {
     raw: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    #[serde(skip)]
+    exit_code: i32,
+}
+
+impl ListUsageEntry {
+    fn failed(provider: Provider, binary: String, path: Option<String>, error: &Error) -> Self {
+        Self {
+            provider: provider.as_str().to_string(),
+            binary,
+            binary_path: path,
+            status: "error",
+            plan: None,
+            windows: None,
+            raw: None,
+            error: Some(error.to_string()),
+            exit_code: error.exit_code(),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -185,17 +195,16 @@ fn validate_timeout(timeout_secs: u64) -> Result<Duration> {
     if timeout_secs == 0 {
         return Err(parameter("--timeout-secs must be at least 1"));
     }
-    Ok(Duration::from_secs(timeout_secs))
+    let duration = Duration::from_secs(timeout_secs);
+    if Instant::now().checked_add(duration).is_none() {
+        return Err(parameter("--timeout-secs is too large"));
+    }
+    Ok(duration)
 }
 
-async fn run_single(
-    provider: Provider,
-    binary: Option<&str>,
-    timeout_secs: u64,
-    debug: bool,
-) -> Result<Response> {
-    let timeout = validate_timeout(timeout_secs)?;
-    let resolved = resolve_single_binary(provider, binary)?;
+async fn run_single(provider: Provider, args: SingleUsageArgs, debug: bool) -> Result<Response> {
+    let timeout = validate_timeout(args.timeout_secs)?;
+    let resolved = resolve_single_binary(provider, args.binary.as_deref())?;
     if debug {
         eprintln!(
             "[debug] resolved provider={} binary={} path={}",
@@ -210,11 +219,11 @@ async fn run_single(
         &resolved.path,
         timeout,
         debug,
-        true,
+        !args.no_include_raw,
     )
     .await?;
     let value = to_value(report).map_err(|error| other(error.to_string()))?;
-    Ok(Response { value, text: None })
+    Ok(Response::success(value))
 }
 
 async fn run_list_usages(
@@ -223,26 +232,49 @@ async fn run_list_usages(
     timeout_secs: u64,
     include_raw: bool,
     debug: bool,
+    strict: bool,
 ) -> Result<Response> {
     let timeout = validate_timeout(timeout_secs)?;
+    let mut indexed = Vec::new();
     let targets = if binaries.is_empty() {
         let selected = if providers.is_empty() {
-            Provider::ALL.to_vec()
+            &Provider::ALL
         } else {
-            providers.to_vec()
+            providers
         };
-        discover_binaries(&selected)
+        discover_binaries(selected)
+            .into_iter()
+            .enumerate()
+            .collect::<Vec<_>>()
     } else {
+        // Validate the complete list before starting any provider process.
+        let specs = binaries
+            .iter()
+            .map(|spec| parse_binary_spec(spec))
+            .collect::<Result<Vec<_>>>()?;
         let dirs = path_dirs();
-        let mut resolved = Vec::with_capacity(binaries.len());
-        for spec in binaries {
-            resolved.push(parse_binary_spec(spec, &dirs)?);
+        let mut resolved = Vec::with_capacity(specs.len());
+        for (index, (provider, binary)) in specs.into_iter().enumerate() {
+            match resolve_explicit_in_paths(provider, binary, &dirs) {
+                Ok(target) => resolved.push((index, target)),
+                Err(error) => {
+                    let name = Path::new(binary)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(binary);
+                    indexed.push((
+                        index,
+                        ListUsageEntry::failed(provider, name.to_string(), None, &error),
+                    ));
+                }
+            }
         }
         resolved
     };
 
+    let no_resolved_explicit_targets = !binaries.is_empty() && targets.is_empty();
     let mut join_set = JoinSet::new();
-    for (index, target) in targets.into_iter().enumerate() {
+    for (index, target) in targets {
         join_set.spawn(async move {
             let outcome = fetch_quota(
                 target.provider,
@@ -257,29 +289,25 @@ async fn run_list_usages(
                 Ok(report) => ListUsageEntry {
                     provider: report.provider,
                     binary: report.binary,
-                    binary_path: report.binary_path,
+                    binary_path: Some(report.binary_path),
                     status: "ok",
                     plan: report.plan,
                     windows: Some(report.windows),
                     raw: report.raw,
                     error: None,
+                    exit_code: 0,
                 },
-                Err(error) => ListUsageEntry {
-                    provider: target.provider.as_str().to_string(),
-                    binary: target.name,
-                    binary_path: target.path.display().to_string(),
-                    status: "error",
-                    plan: None,
-                    windows: None,
-                    raw: None,
-                    error: Some(error.message().to_string()),
-                },
+                Err(error) => ListUsageEntry::failed(
+                    target.provider,
+                    target.name,
+                    Some(target.path.display().to_string()),
+                    &error,
+                ),
             };
             (index, entry)
         });
     }
 
-    let mut indexed = Vec::new();
     while let Some(joined) = join_set.join_next().await {
         match joined {
             Ok(item) => indexed.push(item),
@@ -289,12 +317,27 @@ async fn run_list_usages(
     indexed.sort_by_key(|(index, _)| *index);
     let results: Vec<ListUsageEntry> = indexed.into_iter().map(|(_, entry)| entry).collect();
 
+    let exit_code = if no_resolved_explicit_targets || (strict && results.is_empty()) {
+        255
+    } else if strict {
+        results
+            .iter()
+            .map(|entry| entry.exit_code)
+            .max()
+            .unwrap_or(0)
+    } else {
+        0
+    };
     let payload = ListUsagesOutput {
         observed_at: now_iso8601(),
         results,
     };
     let value = to_value(payload).map_err(|error| other(error.to_string()))?;
-    Ok(Response { value, text: None })
+    Ok(Response {
+        value,
+        text: None,
+        exit_code,
+    })
 }
 
 async fn dispatch(cli: Cli) -> Result<(&'static str, Response)> {
@@ -308,41 +351,23 @@ async fn dispatch(cli: Cli) -> Result<(&'static str, Response)> {
             let binaries = discover_binaries(&selected);
             let value = to_value(ListBinariesOutput { binaries })
                 .map_err(|error| other(error.to_string()))?;
-            Ok(("ListBinaries", Response { value, text: None }))
+            Ok(("ListBinaries", Response::success(value)))
         }
-        Command::Usage(UsageCommand::GetAntigravityUsage {
-            binary,
-            timeout_secs,
-        }) => Ok((
+        Command::Usage(UsageCommand::GetAntigravityUsage(args)) => Ok((
             "GetAntigravityUsage",
-            run_single(
-                Provider::Antigravity,
-                binary.as_deref(),
-                timeout_secs,
-                cli.debug,
-            )
-            .await?,
+            run_single(Provider::Antigravity, args, cli.debug).await?,
         )),
-        Command::Usage(UsageCommand::GetClaudeUsage {
-            binary,
-            timeout_secs,
-        }) => Ok((
+        Command::Usage(UsageCommand::GetClaudeUsage(args)) => Ok((
             "GetClaudeUsage",
-            run_single(Provider::Claude, binary.as_deref(), timeout_secs, cli.debug).await?,
+            run_single(Provider::Claude, args, cli.debug).await?,
         )),
-        Command::Usage(UsageCommand::GetCodexUsage {
-            binary,
-            timeout_secs,
-        }) => Ok((
+        Command::Usage(UsageCommand::GetCodexUsage(args)) => Ok((
             "GetCodexUsage",
-            run_single(Provider::Codex, binary.as_deref(), timeout_secs, cli.debug).await?,
+            run_single(Provider::Codex, args, cli.debug).await?,
         )),
-        Command::Usage(UsageCommand::GetGrokUsage {
-            binary,
-            timeout_secs,
-        }) => Ok((
+        Command::Usage(UsageCommand::GetGrokUsage(args)) => Ok((
             "GetGrokUsage",
-            run_single(Provider::Grok, binary.as_deref(), timeout_secs, cli.debug).await?,
+            run_single(Provider::Grok, args, cli.debug).await?,
         )),
         Command::Usage(UsageCommand::ListUsages {
             providers,
@@ -350,6 +375,7 @@ async fn dispatch(cli: Cli) -> Result<(&'static str, Response)> {
             timeout_secs,
             include_raw,
             no_include_raw,
+            strict,
         }) => Ok((
             "ListUsages",
             run_list_usages(
@@ -358,6 +384,7 @@ async fn dispatch(cli: Cli) -> Result<(&'static str, Response)> {
                 timeout_secs,
                 include_raw && !no_include_raw,
                 cli.debug,
+                strict,
             )
             .await?,
         )),
@@ -388,12 +415,27 @@ async fn main() {
 
     let format = cli.output;
     let outcome = match dispatch(cli).await {
-        Ok((title, response)) => output::render(title, response, format),
+        Ok((title, response)) => {
+            let exit_code = response.exit_code;
+            output::render(title, response, format).map(|rendered| (rendered, exit_code))
+        }
         Err(error) => Err(error),
     };
 
     match outcome {
-        Ok(rendered) => print!("{rendered}"),
+        Ok((rendered, exit_code)) => {
+            let mut stdout = io::stdout().lock();
+            if let Err(error) = stdout
+                .write_all(rendered.as_bytes())
+                .and_then(|()| stdout.flush())
+            {
+                eprintln!("error: failed writing output: {error}");
+                std::process::exit(255);
+            }
+            if exit_code != 0 {
+                std::process::exit(exit_code);
+            }
+        }
         Err(error) => {
             eprintln!("error: {error}");
             std::process::exit(error.exit_code());
@@ -421,12 +463,9 @@ mod tests {
         .expect("should parse");
         assert_eq!(cli.output, OutputFormat::Table);
         match cli.command {
-            Command::Usage(UsageCommand::GetAntigravityUsage {
-                binary,
-                timeout_secs,
-            }) => {
-                assert_eq!(binary.as_deref(), Some("agt.agent001"));
-                assert_eq!(timeout_secs, 10);
+            Command::Usage(UsageCommand::GetAntigravityUsage(args)) => {
+                assert_eq!(args.binary.as_deref(), Some("agt.agent001"));
+                assert_eq!(args.timeout_secs, 10);
             }
             _ => panic!("unexpected command"),
         }

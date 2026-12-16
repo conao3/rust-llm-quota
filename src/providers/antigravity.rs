@@ -97,23 +97,18 @@ pub fn parse_usage_json(stdout: &str) -> Result<ProviderFetchResult> {
         return Err(target("antigravity CLI returned empty output"));
     }
 
-    let envelope: Value = serde_json::from_str(trimmed)
-        .map_err(|error| target(format!("antigravity CLI returned invalid JSON: {error}")))?;
+    let envelope: Value = serde_json::from_str(trimmed).map_err(|error| {
+        target(format!(
+            "antigravity CLI returned invalid JSON at line {}, column {}",
+            error.line(),
+            error.column()
+        ))
+    })?;
 
-    if let Some(status) = envelope.get("status").and_then(Value::as_str)
-        && status != "SUCCESS"
+    if let Some(status) = envelope.get("status")
+        && status.as_str() != Some("SUCCESS")
     {
-        let detail = envelope
-            .get("error")
-            .and_then(|err| {
-                err.as_str()
-                    .or_else(|| err.get("message").and_then(Value::as_str))
-            })
-            .or_else(|| non_empty_str(&envelope, "response"))
-            .unwrap_or("usage command failed");
-        return Err(target(format!(
-            "antigravity CLI error ({status}): {detail}"
-        )));
+        return Err(target("antigravity CLI reported a usage error"));
     }
 
     let data = envelope
@@ -326,7 +321,7 @@ mod tests {
 
         let err = parse_usage_json(&sample).expect_err("error status should fail");
         assert_eq!(err.exit_code(), 254);
-        assert!(err.message().contains("not signed in"));
+        assert_eq!(err.message(), "antigravity CLI reported a usage error");
     }
 
     #[test]

@@ -91,11 +91,7 @@ pub fn parse_control_response(envelope: &Value) -> Result<ProviderFetchResult> {
         .and_then(Value::as_str)
         .unwrap_or("");
     if subtype != "success" {
-        let err_msg = envelope
-            .pointer("/response/error")
-            .and_then(Value::as_str)
-            .unwrap_or("control_request get_usage failed");
-        return Err(target(format!("claude CLI error: {err_msg}")));
+        return Err(target("claude CLI rejected get_usage"));
     }
 
     let payload = envelope
@@ -137,10 +133,10 @@ pub fn parse_control_response(envelope: &Value) -> Result<ProviderFetchResult> {
     let limits = rate_limits
         .get("limits")
         .and_then(Value::as_array)
-        .cloned()
+        .map(Vec::as_slice)
         .unwrap_or_default();
 
-    for limit in &limits {
+    for limit in limits {
         if limit.get("kind").and_then(Value::as_str) == Some("weekly_all") {
             push_unique(
                 &mut windows,
@@ -162,7 +158,7 @@ pub fn parse_control_response(envelope: &Value) -> Result<ProviderFetchResult> {
         );
     }
 
-    for limit in &limits {
+    for limit in limits {
         if limit.get("kind").and_then(Value::as_str) != Some("weekly_scoped") {
             continue;
         }
@@ -202,6 +198,10 @@ pub fn parse_control_response(envelope: &Value) -> Result<ProviderFetchResult> {
                 );
             }
         }
+    }
+
+    if windows.is_empty() {
+        return Err(target("claude CLI returned no usable rate limit windows"));
     }
 
     Ok(ProviderFetchResult {

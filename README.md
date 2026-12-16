@@ -30,6 +30,12 @@ llm-quota usage get-antigravity-usage
 # Specify any custom binary name or absolute path (e.g. agt.agent001)
 llm-quota usage get-antigravity-usage --binary agt.agent001
 llm-quota usage list-usages --binaries antigravity:agt.agent001 claude.conao3 codex.agent001
+
+# Keep the batch report on stdout, but signal incomplete results to scripts
+llm-quota usage list-usages --providers antigravity codex --strict
+
+# Show only the normalized single-provider report
+llm-quota usage get-codex-usage --no-include-raw
 ```
 
 ## Command line
@@ -40,11 +46,11 @@ Commands follow the AWS CLI grammar: `llm-quota [global options] <command> <subc
 - `help` works at every level: `llm-quota help`, `llm-quota usage help`, `llm-quota usage get-antigravity-usage help`.
 - Subcommands:
   - `provider list-binaries [--providers <provider> ...]`
-  - `usage get-antigravity-usage [--binary <name-or-path>] [--timeout-secs <n>]`
-  - `usage get-claude-usage [--binary <name-or-path>] [--timeout-secs <n>]`
-  - `usage get-codex-usage [--binary <name-or-path>] [--timeout-secs <n>]`
-  - `usage get-grok-usage [--binary <name-or-path>] [--timeout-secs <n>]`
-  - `usage list-usages [--providers <provider> ...] [--binaries <spec> ...] [--timeout-secs <n>] [--include-raw | --no-include-raw]`
+  - `usage get-antigravity-usage [--binary <name-or-path>] [--timeout-secs <n>] [--no-include-raw]`
+  - `usage get-claude-usage [--binary <name-or-path>] [--timeout-secs <n>] [--no-include-raw]`
+  - `usage get-codex-usage [--binary <name-or-path>] [--timeout-secs <n>] [--no-include-raw]`
+  - `usage get-grok-usage [--binary <name-or-path>] [--timeout-secs <n>] [--no-include-raw]`
+  - `usage list-usages [--providers <provider> ...] [--binaries <spec> ...] [--timeout-secs <n>] [--include-raw | --no-include-raw] [--strict]`
 
 ### Binary resolution order
 
@@ -63,6 +69,18 @@ For `list-usages --binaries`:
 
 - Names matching `<base>` or `<base>.*` infer their provider automatically.
 - Arbitrary names (such as `agt.agent001`) can be prefixed with `<provider>:<binary>`, e.g. `antigravity:agt.agent001`.
+
+### Timeouts and diagnostics
+
+The per-binary timeout defaults to 20 seconds and covers subprocess I/O, including
+writing requests and waiting for output. The Antigravity JSON document is limited to
+4 MiB; each line of a streaming provider response is limited to 1 MiB. Streaming
+providers can emit startup noise or unrelated messages before the expected response.
+
+Diagnostics, including those enabled by `--debug`, do not print provider stdout,
+stderr, or protocol error bodies. Successful single-provider reports still include
+the `Raw` payload by default; use `--no-include-raw` when sharing output. Batch reports
+omit `Raw` by default; `--include-raw` explicitly enables it.
 
 ## Output
 
@@ -95,6 +113,17 @@ All JSON keys use PascalCase:
 - `252`: invalid command grammar or parameter
 - `254`: target CLI failed, timed out, or returned an error/unparseable response
 - `255`: binary not found or other local failure
+
+Batch queries return one row per target, with `Status` set to `ok` or `error`.
+An explicitly requested binary that cannot be located still gets an error row
+in the requested order; that row has no `BinaryPath`. Malformed binary specs
+are rejected before any provider process starts.
+
+By default, a batch can exit `0` with failed rows or no discovered targets; if
+none of the explicitly requested binaries resolve, it exits `255`. With
+`list-usages --strict`, the report is still printed before the command exits:
+`255` for no matches or any local failure, `254` for a provider-only failure,
+and `0` when every query succeeds.
 
 ## Development
 

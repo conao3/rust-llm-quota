@@ -1,0 +1,259 @@
+#![cfg(unix)]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::process::{Command, Output};
+
+use serde_json::Value;
+use tempfile::TempDir;
+
+const USAGE_JSON: &str = r#"{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"weekly","remaining_fraction":0.75}]}],"fixture":"FAKE_PRIVATE"}}}"#;
+
+struct Sandbox {
+    root: TempDir,
+}
+
+impl Sandbox {
+    fn new() -> Self {
+        let root = tempfile::tempdir().expect("create sandbox");
+        fs::create_dir(root.path().join("tmp")).expect("create subprocess temp directory");
+        Self { root }
+    }
+
+    fn stub(&self, name: &str, body: &str) {
+        let path = self.root.path().join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write stub");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("make executable");
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        let cwd = self.root.path();
+        Command::new(env!("CARGO_BIN_EXE_llm-quota"))
+            .current_dir(cwd)
+            .env_clear()
+            .env("HOME", cwd)
+            .env("TMPDIR", cwd.join("tmp"))
+            .env("PATH", cwd)
+            .args(args)
+            .output()
+            .expect("run llm-quota")
+    }
+}
+
+fn json(result: &Output, code: i32) -> Value {
+    assert_eq!(
+        result.status.code(),
+        Some(code),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    serde_json::from_slice(&result.stdout).expect("valid JSON output")
+}
+
+fn error(result: &Output, code: i32, message: &str) {
+    assert_eq!(result.status.code(), Some(code), "{result:?}");
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains(message), "{stderr}");
+    assert!(!stderr.contains("FAKE_PRIVATE"), "{stderr}");
+}
+
+#[test]
+fn single_query_keeps_raw_by_default_and_can_omit_it() {
+    let sandbox = Sandbox::new();
+    sandbox.stub(
+        "agy.demo",
+        &format!(
+            r#"[ "$1" = usage ] && [ "$2" = --json ] || exit 9
+printf '%s\n' '{USAGE_JSON}'
+printf '%s\n' 'FAKE_PRIVATE' >&2"#
+        ),
+    );
+    let args = ["--debug", "usage", "get-antigravity-usage"];
+    let result = sandbox.run(&args);
+    let value = json(&result, 0);
+    assert_eq!(value["Binary"], "agy.demo");
+    assert_eq!(value["Windows"][0]["RemainingPercent"], 75.0);
+    assert_eq!(value["Raw"]["Fixture"], "FAKE_PRIVATE");
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("stdout_bytes="));
+    assert!(!stderr.contains("FAKE_PRIVATE"));
+
+    let mut args = args.to_vec();
+    args.push("--no-include-raw");
+    let value = json(&sandbox.run(&args), 0);
+    assert!(value.get("Raw").is_none());
+    assert_eq!(value["Windows"][0]["RemainingPercent"], 75.0);
+}
+
+#[test]
+fn partial_batch_preserves_input_order_and_prints_before_strict_exit() {
+    let sandbox = Sandbox::new();
+    sandbox.stub("agy.good", &format!("printf '%s\\n' '{USAGE_JSON}'"));
+    sandbox.stub("agy.bad", "printf 'FAKE_PRIVATE' >&2; exit 9");
+    let args = [
+        "usage",
+        "list-usages",
+        "--binaries",
+        "agy.missing",
+        "agy.bad",
+        "agy.good",
+    ];
+    let result = sandbox.run(&args);
+    let value = json(&result, 0);
+    let rows = value["Results"].as_array().expect("results array");
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["Binary"], "agy.missing");
+    assert_eq!(rows[0]["Status"], "error");
+    assert!(rows[0].get("BinaryPath").is_none());
+    assert_eq!(rows[1]["Binary"], "agy.bad");
+    assert_eq!(rows[1]["Status"], "error");
+    assert!(
+        rows[1]["Error"]
+            .as_str()
+            .unwrap()
+            .contains("exit status: 9")
+    );
+    assert!(!String::from_utf8_lossy(&result.stdout).contains("FAKE_PRIVATE"));
+    assert_eq!(rows[2]["Binary"], "agy.good");
+    assert_eq!(rows[2]["Status"], "ok");
+    assert_eq!(rows[2]["Windows"][0]["UsedPercent"], 25.0);
+
+    let mut args = args.to_vec();
+    args.push("--strict");
+    let value = json(&sandbox.run(&args), 255);
+    assert_eq!(&value["Results"], &serde_json::json!(rows));
+
+    args.retain(|arg| *arg != "agy.missing");
+    let value = json(&sandbox.run(&args), 254);
+    assert_eq!(value["Results"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn empty_batch_and_malformed_explicit_specs_have_distinct_statuses() {
+    let sandbox = Sandbox::new();
+    let value = json(&sandbox.run(&["usage", "list-usages"]), 0);
+    assert_eq!(value["Results"], serde_json::json!([]));
+    let value = json(&sandbox.run(&["usage", "list-usages", "--strict"]), 255);
+    assert_eq!(value["Results"], serde_json::json!([]));
+    let value = json(
+        &sandbox.run(&["usage", "list-usages", "--binaries", "agy.missing"]),
+        255,
+    );
+    assert_eq!(value["Results"][0]["Status"], "error");
+    sandbox.stub("agy", "printf invoked > marker");
+    error(
+        &sandbox.run(&["usage", "list-usages", "--binaries", "agy", "grok:"]),
+        252,
+        "must include a binary",
+    );
+    assert!(!sandbox.root.path().join("marker").exists());
+    error(
+        &sandbox.run(&["usage", "get-antigravity-usage", "--timeout-secs", "0"]),
+        252,
+        "must be at least 1",
+    );
+}
+
+#[test]
+fn jsonl_ignores_noisy_frames_and_does_not_log_payloads() {
+    let sandbox = Sandbox::new();
+    sandbox.stub(
+        "codex",
+        r#"[ "$1" = app-server ] || exit 9
+IFS= read -r initialize && IFS= read -r ready && IFS= read -r request || exit 10
+case "$request" in *account/rateLimits/read*) ;; *) exit 11 ;; esac
+printf '\377FAKE_PRIVATE\n'
+printf '%s\n' '{"id":1,"result":{}}' '{"id":2,"method":"unrelated"}'
+printf '%s\n' '{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":22,"windowDurationMins":300}},"ignored":"FAKE_PRIVATE"}}'
+printf '%s\n' 'FAKE_PRIVATE' >&2"#,
+    );
+    let result = sandbox.run(&["--debug", "usage", "get-codex-usage", "--no-include-raw"]);
+    let value = json(&result, 0);
+    assert_eq!(value["Windows"][0]["UsedPercent"], 22.0);
+    assert!(!String::from_utf8_lossy(&result.stdout).contains("FAKE_PRIVATE"));
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("skipped 3 lines"));
+    assert!(!stderr.contains("FAKE_PRIVATE"));
+}
+
+#[test]
+fn provider_protocol_errors_do_not_echo_untrusted_payloads() {
+    let sandbox = Sandbox::new();
+    sandbox.stub(
+        "grok",
+        r#"IFS= read -r initialize && IFS= read -r billing || exit 9
+printf '%s\n' '{"id":2,"error":{"code":-1,"message":"FAKE_PRIVATE"}}'"#,
+    );
+    error(
+        &sandbox.run(&["--debug", "usage", "get-grok-usage"]),
+        254,
+        "grok CLI rejected _x.ai/billing",
+    );
+    sandbox.stub("agy", "printf '\\377FAKE_PRIVATE\\n'");
+    error(
+        &sandbox.run(&["usage", "get-antigravity-usage"]),
+        254,
+        "stdout is not valid UTF-8",
+    );
+}
+
+#[test]
+fn deadlines_cover_held_open_pipes_and_streams_without_responses() {
+    let sandbox = Sandbox::new();
+    sandbox.stub("agy", "command -p sleep 4 &\nprintf '{}\\n'");
+    error(
+        &sandbox.run(&["usage", "get-antigravity-usage", "--timeout-secs", "1"]),
+        254,
+        "timed out after 1s",
+    );
+    sandbox.stub("codex", "while IFS= read -r line; do :; done");
+    error(
+        &sandbox.run(&["usage", "get-codex-usage", "--timeout-secs", "1"]),
+        254,
+        "timed out after 1s",
+    );
+}
+
+#[test]
+fn output_limits_reject_large_documents_and_unterminated_frames() {
+    let sandbox = Sandbox::new();
+    let large = r#"chunk=x
+n=0
+while [ "$n" -lt 21 ]; do
+    chunk=$chunk$chunk
+    n=$((n + 1))
+done
+printf '%s%sx' "$chunk" "$chunk""#;
+    sandbox.stub("agy", large);
+    error(
+        &sandbox.run(&["usage", "get-antigravity-usage"]),
+        254,
+        "stdout exceeded 4194304 bytes",
+    );
+    sandbox.stub(
+        "codex",
+        &format!(
+            "IFS= read -r init && IFS= read -r ready && IFS= read -r usage || exit 9\n{large}"
+        ),
+    );
+    error(
+        &sandbox.run(&["usage", "get-codex-usage"]),
+        254,
+        "stdout line exceeded 1048576 bytes",
+    );
+}
+
+#[test]
+fn claude_accepts_a_relative_wrapper_with_a_separate_working_directory() {
+    let sandbox = Sandbox::new();
+    sandbox.stub(
+        "claude",
+        r#"IFS= read -r init && IFS= read -r usage || exit 9
+printf '%s\n' '{"type":"control_response","response":{"subtype":"success","request_id":"2","response":{"rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":20}}}}}'"#,
+    );
+    let value = json(
+        &sandbox.run(&["usage", "get-claude-usage", "--binary", "./claude"]),
+        0,
+    );
+    assert_eq!(value["Windows"][0]["UsedPercent"], 20.0);
+}

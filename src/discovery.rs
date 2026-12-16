@@ -51,7 +51,18 @@ fn is_executable_file(path: &Path) -> bool {
 
 pub fn path_dirs() -> Vec<PathBuf> {
     env::var_os("PATH")
-        .map(|paths| env::split_paths(&paths).collect())
+        .map(|paths| {
+            env::split_paths(&paths)
+                .filter_map(|dir| {
+                    let dir = if dir.as_os_str().is_empty() {
+                        Path::new(".")
+                    } else {
+                        &dir
+                    };
+                    std::path::absolute(dir).ok()
+                })
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -129,10 +140,16 @@ pub fn resolve_explicit_in_paths(
             .and_then(|s| s.to_str())
             .unwrap_or(trimmed)
             .to_string();
+        let path = std::path::absolute(&candidate_path).map_err(|error| {
+            other(format!(
+                "cannot resolve {}: {error}",
+                candidate_path.display()
+            ))
+        })?;
         return Ok(DiscoveredBinary {
             provider,
             name,
-            path: candidate_path,
+            path,
         });
     }
 
@@ -201,7 +218,7 @@ pub fn resolve_single_binary(
     resolve_single_in_paths(provider, explicit, env_override.as_deref(), &path_dirs())
 }
 
-pub fn parse_binary_spec(spec: &str, dirs: &[PathBuf]) -> Result<DiscoveredBinary> {
+pub fn parse_binary_spec(spec: &str) -> Result<(Provider, &str)> {
     let trimmed = spec.trim();
     if let Some((provider_str, binary)) = trimmed.split_once(':') {
         let provider = match provider_str {
@@ -215,7 +232,13 @@ pub fn parse_binary_spec(spec: &str, dirs: &[PathBuf]) -> Result<DiscoveredBinar
                 )));
             }
         };
-        return resolve_explicit_in_paths(provider, binary, dirs);
+        let binary = binary.trim();
+        if binary.is_empty() {
+            return Err(parameter(
+                "--binaries specs must include a binary name or path",
+            ));
+        }
+        return Ok((provider, binary));
     }
 
     let provider = infer_provider(trimmed).ok_or_else(|| {
@@ -223,7 +246,7 @@ pub fn parse_binary_spec(spec: &str, dirs: &[PathBuf]) -> Result<DiscoveredBinar
             "cannot infer provider from binary `{trimmed}`; prefix it as <provider>:<binary> (e.g. antigravity:{trimmed})"
         ))
     })?;
-    resolve_explicit_in_paths(provider, trimmed, dirs)
+    Ok((provider, trimmed))
 }
 
 #[cfg(test)]
@@ -285,9 +308,8 @@ mod tests {
                 .expect("custom agt");
         assert_eq!(custom.name, "agt.agent001");
 
-        let spec = parse_binary_spec("antigravity:agt.agent001", &dirs).expect("spec");
-        assert_eq!(spec.provider, Provider::Antigravity);
-        assert_eq!(spec.name, "agt.agent001");
+        let spec = parse_binary_spec("antigravity:agt.agent001").expect("spec");
+        assert_eq!(spec, (Provider::Antigravity, "agt.agent001"));
     }
 
     #[cfg(unix)]

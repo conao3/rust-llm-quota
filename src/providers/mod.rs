@@ -204,7 +204,7 @@ pub fn window_duration_label(window_minutes: i64) -> Option<String> {
         43_200 => "Monthly".to_string(),
         m if m < 60 => format!("{m}-minute"),
         m if m < 1_440 => format!("{}-hour", (m + 30) / 60),
-        m => format!("{}-day", (m + 720) / 1_440),
+        m => format!("{}-day", m / 1_440 + i64::from(m % 1_440 >= 720)),
     };
     Some(label)
 }

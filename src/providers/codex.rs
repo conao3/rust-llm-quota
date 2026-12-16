@@ -47,6 +47,7 @@ pub async fn fetch(
     let label = format!("{} app-server", binary_path.display());
     let envelope = run_json_line_exchange(command, &requests, timeout, debug, &label, |value| {
         value.get("id").and_then(Value::as_i64) == Some(2)
+            && (value.get("result").is_some() || value.get("error").is_some())
     })
     .await?;
 
@@ -58,7 +59,8 @@ fn parse_window(prefix: Option<&str>, slot: &str, raw: &Value) -> Option<UsageWi
     let used_percent = obj
         .get("usedPercent")
         .or_else(|| obj.get("used_percent"))
-        .and_then(Value::as_f64)?;
+        .and_then(Value::as_f64)
+        .filter(|percent| percent.is_finite() && *percent >= 0.0)?;
     let window_minutes = obj
         .get("windowDurationMins")
         .or_else(|| obj.get("window_minutes"))
@@ -90,12 +92,8 @@ fn parse_window(prefix: Option<&str>, slot: &str, raw: &Value) -> Option<UsageWi
 }
 
 pub fn parse_rpc_response(envelope: &Value) -> Result<ProviderFetchResult> {
-    if let Some(error) = envelope.get("error") {
-        let msg = error
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("account/rateLimits/read failed");
-        return Err(target(format!("codex CLI error: {msg}")));
+    if envelope.get("error").is_some_and(|value| !value.is_null()) {
+        return Err(target("codex CLI rejected account/rateLimits/read"));
     }
 
     let result = envelope
