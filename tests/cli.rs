@@ -1,7 +1,9 @@
 #![cfg(unix)]
 
+use std::env;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
 use std::process::{Command, Output};
 
 use serde_json::Value;
@@ -197,10 +199,24 @@ printf '%s\n' '{"id":2,"error":{"code":-1,"message":"FAKE_PRIVATE"}}'"#,
     );
 }
 
+fn find_sleep() -> PathBuf {
+    env::var_os("PATH")
+        .into_iter()
+        .flat_map(|paths| env::split_paths(&paths).collect::<Vec<_>>())
+        .map(|dir| dir.join("sleep"))
+        .find(|candidate| candidate.is_file())
+        .expect("locate sleep in PATH")
+}
+
 #[test]
 fn deadlines_cover_held_open_pipes_and_streams_without_responses() {
     let sandbox = Sandbox::new();
-    sandbox.stub("agy", "command -p sleep 4 &\nprintf '{}\\n'");
+    let sleep = find_sleep();
+    let sleep = sleep
+        .to_str()
+        .expect("UTF-8 sleep path")
+        .replace('\'', "'\\''");
+    sandbox.stub("agy", &format!("'{sleep}' 4 &\nprintf '{{}}\\n'"));
     error(
         &sandbox.run(&["usage", "get-antigravity-usage", "--timeout-secs", "1"]),
         254,
