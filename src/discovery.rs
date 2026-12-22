@@ -8,11 +8,19 @@ use serde::Serialize;
 use crate::error::{Result, other, parameter};
 use crate::providers::Provider;
 
+fn serialize_display_path<S>(path: &Path, serializer: S) -> std::result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.serialize_str(&path.display().to_string())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct DiscoveredBinary {
     pub provider: Provider,
     pub name: String,
+    #[serde(serialize_with = "serialize_display_path")]
     pub path: PathBuf,
 }
 
@@ -397,5 +405,17 @@ mod tests {
             .expect_err("non-UTF-8 env var should fail");
         assert_eq!(err.exit_code(), 255);
         assert!(err.message().contains("LLM_QUOTA_AGY_BIN"));
+
+        let binary = DiscoveredBinary {
+            provider: Provider::Antigravity,
+            name: "agy".to_string(),
+            path: PathBuf::from(OsStr::from_bytes(b"/tmp/non-utf8-\xff/agy")),
+        };
+        let serialized = serde_json::to_value(&binary).expect("lossy path serialization");
+        assert!(
+            serialized["Path"]
+                .as_str()
+                .is_some_and(|path| path.ends_with("/agy"))
+        );
     }
 }

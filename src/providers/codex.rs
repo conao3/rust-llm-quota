@@ -7,7 +7,7 @@ use tokio::process::Command;
 use crate::error::{Result, target};
 use crate::process::{check_jsonrpc_early_error, run_json_line_exchange};
 use crate::providers::{ProviderFetchResult, UsageWindow, window_duration_label};
-use crate::time::unix_seconds_to_iso8601;
+use crate::time::checked_unix_seconds_to_iso8601;
 
 pub async fn fetch(
     binary_path: &Path,
@@ -55,6 +55,21 @@ pub async fn fetch(
     parse_rpc_response(&envelope)
 }
 
+fn parse_unix_seconds(value: &Value) -> Option<i64> {
+    if let Some(secs) = value.as_i64() {
+        return Some(secs);
+    }
+    let float = value.as_f64()?;
+    if !float.is_finite() || float.fract() != 0.0 {
+        return None;
+    }
+    const MAX_EXACT_INT: f64 = 9_007_199_254_740_992.0;
+    if !(-MAX_EXACT_INT..=MAX_EXACT_INT).contains(&float) {
+        return None;
+    }
+    Some(float as i64)
+}
+
 fn parse_window(prefix: Option<&str>, slot: &str, raw: &Value) -> Option<UsageWindow> {
     let obj = raw.as_object()?;
     let used_percent = obj
@@ -70,9 +85,9 @@ fn parse_window(prefix: Option<&str>, slot: &str, raw: &Value) -> Option<UsageWi
     let resets_at = obj
         .get("resetsAt")
         .or_else(|| obj.get("resets_at"))
-        .and_then(Value::as_i64)
+        .and_then(parse_unix_seconds)
         .filter(|ts| *ts > 0)
-        .map(unix_seconds_to_iso8601);
+        .and_then(checked_unix_seconds_to_iso8601);
 
     let period_type = match prefix {
         Some(name) => format!("{name}_{slot}_{window_minutes}m"),
@@ -119,9 +134,17 @@ pub fn parse_rpc_response(envelope: &Value) -> Result<ProviderFetchResult> {
         }
     }
 
+    let primary_limit_id = rate_limits
+        .get("limitId")
+        .or_else(|| rate_limits.get("limit_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("codex");
+
     if let Some(by_id) = result.get("rateLimitsByLimitId").and_then(Value::as_object) {
         for (limit_id, entry) in by_id {
-            if limit_id == "codex" {
+            if limit_id == primary_limit_id {
                 continue;
             }
             let display_prefix = entry
@@ -191,5 +214,57 @@ mod tests {
         assert_eq!(parsed.windows[0].used_percent, 22.0);
         assert_eq!(parsed.windows[0].remaining_percent, 78.0);
         assert!(parsed.windows[0].resets_at.is_some());
+    }
+
+    #[test]
+    fn deduplicates_custom_primary_limit_id_and_accepts_float_resets_at() {
+        let sample = json!({
+            "id": 2,
+            "result": {
+                "rateLimits": {
+                    "limitId": "codex_pro",
+                    "primary": {
+                        "usedPercent": 15,
+                        "windowDurationMins": 300,
+                        "resetsAt": 1735689600.0
+                    },
+                    "secondary": {
+                        "usedPercent": 40,
+                        "windowDurationMins": 10080,
+                        "resetsAt": 1796345546000_i64
+                    }
+                },
+                "rateLimitsByLimitId": {
+                    "codex_pro": {
+                        "limitId": "codex_pro",
+                        "primary": {
+                            "usedPercent": 15,
+                            "windowDurationMins": 300
+                        }
+                    },
+                    "spark": {
+                        "limitId": "spark",
+                        "limitName": "Spark",
+                        "primary": {
+                            "usedPercent": 5,
+                            "windowDurationMins": 300,
+                            "resetsAt": 1735689600.5
+                        }
+                    }
+                }
+            }
+        });
+
+        let parsed = parse_rpc_response(&sample).expect("parse should succeed");
+        assert_eq!(parsed.windows.len(), 3);
+        assert_eq!(parsed.windows[0].period_type, "primary_300m");
+        assert_eq!(
+            parsed.windows[0].resets_at.as_deref(),
+            Some("2025-01-01T00:00:00Z")
+        );
+        assert_eq!(parsed.windows[1].period_type, "secondary_10080m");
+        assert_eq!(parsed.windows[1].resets_at, None);
+        assert_eq!(parsed.windows[2].period_type, "Spark_primary_300m");
+        assert_eq!(parsed.windows[2].resets_at, None);
     }
 }

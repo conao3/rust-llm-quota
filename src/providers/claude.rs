@@ -9,6 +9,17 @@ use crate::error::{Result, target};
 use crate::process::{check_jsonrpc_early_error, run_json_line_exchange};
 use crate::providers::{ProviderFetchResult, UsageWindow};
 
+fn select_working_dir(preferred: &Path) -> Option<&Path> {
+    if preferred.is_dir() {
+        return Some(preferred);
+    }
+    let fallback = Path::new("/tmp");
+    if fallback.is_dir() {
+        return Some(fallback);
+    }
+    None
+}
+
 pub async fn fetch(
     binary_path: &Path,
     timeout: Duration,
@@ -26,8 +37,11 @@ pub async fn fetch(
             "--setting-sources",
             "",
         ])
-        .current_dir(env::temp_dir())
         .env_remove("ELECTRON_RUN_AS_NODE");
+    let temp_dir = env::temp_dir();
+    if let Some(workdir) = select_working_dir(&temp_dir) {
+        command.current_dir(workdir);
+    }
 
     let requests = vec![
         json!({
@@ -167,6 +181,7 @@ pub fn parse_control_response(envelope: &Value) -> Result<ProviderFetchResult> {
         );
     }
 
+    let mut added_scoped_limit = false;
     for limit in limits {
         if limit.get("kind").and_then(Value::as_str) != Some("weekly_scoped") {
             continue;
@@ -183,6 +198,7 @@ pub fn parse_control_response(envelope: &Value) -> Result<ProviderFetchResult> {
         else {
             continue;
         };
+        let before = windows.len();
         push_unique(
             &mut windows,
             format!("seven_day_model_{}", display_name.to_ascii_lowercase()),
@@ -190,9 +206,12 @@ pub fn parse_control_response(envelope: &Value) -> Result<ProviderFetchResult> {
             limit.get("percent").and_then(Value::as_f64),
             limit.get("resets_at").and_then(Value::as_str),
         );
+        if windows.len() > before {
+            added_scoped_limit = true;
+        }
     }
 
-    if limits.is_empty() {
+    if !added_scoped_limit {
         for (key, label) in [
             ("seven_day_opus", "Weekly · Opus"),
             ("seven_day_sonnet", "Weekly · Sonnet"),
@@ -288,5 +307,37 @@ mod tests {
         });
         let err = parse_control_response(&sample).expect_err("should fail when unavailable");
         assert_eq!(err.exit_code(), 254);
+    }
+
+    #[test]
+    fn falls_back_to_legacy_scoped_windows_when_limits_lack_weekly_scoped() {
+        let sample = json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": "2",
+                "response": {
+                    "rate_limits_available": true,
+                    "rate_limits": {
+                        "seven_day_opus": {
+                            "utilization": 45,
+                            "resets_at": "2026-12-05T20:00:00Z"
+                        },
+                        "limits": [
+                            {
+                                "kind": "weekly_all",
+                                "percent": 20,
+                                "resets_at": "2026-12-05T20:00:00Z"
+                            }
+                        ]
+                    }
+                }
+            }
+        });
+        let parsed = parse_control_response(&sample).expect("parse should succeed");
+        assert_eq!(parsed.windows.len(), 2);
+        assert_eq!(parsed.windows[0].period_type, "seven_day");
+        assert_eq!(parsed.windows[1].period_type, "seven_day_opus");
+        assert_eq!(parsed.windows[1].used_percent, 45.0);
     }
 }

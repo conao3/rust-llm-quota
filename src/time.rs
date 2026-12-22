@@ -1,35 +1,63 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
+const MIN_FOUR_DIGIT_YEAR_SECS: i64 = -62_167_219_200;
+const MAX_FOUR_DIGIT_YEAR_SECS: i64 = 253_402_300_799;
+
 pub fn now_iso8601() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
+        .map(|duration| i64::try_from(duration.as_secs()).unwrap_or(MAX_FOUR_DIGIT_YEAR_SECS))
         .unwrap_or(0);
     unix_seconds_to_iso8601(secs)
 }
 
-pub fn unix_seconds_to_iso8601(secs: i64) -> String {
+pub fn checked_unix_seconds_to_iso8601(secs: i64) -> Option<String> {
+    if !(MIN_FOUR_DIGIT_YEAR_SECS..=MAX_FOUR_DIGIT_YEAR_SECS).contains(&secs) {
+        return None;
+    }
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
     let hour = rem / 3_600;
     let minute = (rem % 3_600) / 60;
     let second = rem % 60;
-    let (year, month, day) = civil_from_days(days);
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+    let (year, month, day) = civil_from_days(days)?;
+    Some(format!(
+        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z"
+    ))
 }
 
-fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
-    let z = days_since_epoch + 719_468;
+pub fn unix_seconds_to_iso8601(secs: i64) -> String {
+    if let Some(formatted) = checked_unix_seconds_to_iso8601(secs) {
+        return formatted;
+    }
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+    let (year, month, day) = civil_from_days(days).unwrap_or((9999, 12, 31));
+    if year < 0 {
+        format!(
+            "-{:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z",
+            year.unsigned_abs()
+        )
+    } else {
+        format!("+{year:05}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+    }
+}
+
+fn civil_from_days(days_since_epoch: i64) -> Option<(i64, u32, u32)> {
+    let z = days_since_epoch.checked_add(719_468)?;
     let era = z.div_euclid(146_097);
     let doe = (z - era * 146_097) as u64;
     let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
+    let y = era.checked_mul(400)?.checked_add(yoe as i64)?;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + if m <= 2 { 1 } else { 0 };
-    (year, m as u32, d as u32)
+    let year = y.checked_add(if m <= 2 { 1 } else { 0 })?;
+    Some((year, m as u32, d as u32))
 }
 
 #[cfg(test)]
@@ -47,5 +75,12 @@ mod tests {
             unix_seconds_to_iso8601(1_709_164_800),
             "2024-02-29T00:00:00Z"
         );
+        assert_eq!(
+            checked_unix_seconds_to_iso8601(253_402_300_799).as_deref(),
+            Some("9999-12-31T23:59:59Z")
+        );
+        assert_eq!(checked_unix_seconds_to_iso8601(253_402_300_800), None);
+        assert_eq!(civil_from_days(i64::MAX), None);
+        assert!(unix_seconds_to_iso8601(-62_167_219_201).starts_with("-0001-"));
     }
 }

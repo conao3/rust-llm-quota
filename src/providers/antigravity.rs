@@ -49,7 +49,15 @@ fn family_info(group: &str) -> (String, String) {
     match group {
         "Gemini Models" => ("gemini".to_string(), "Gemini".to_string()),
         "Claude and GPT models" => ("claude_gpt".to_string(), "Claude & GPT".to_string()),
-        other => (slugify(other), other.to_string()),
+        other => {
+            let slug = slugify(other);
+            let family_slug = if slug.is_empty() {
+                "unknown".to_string()
+            } else {
+                slug
+            };
+            (family_slug, other.to_string())
+        }
     }
 }
 
@@ -328,5 +336,30 @@ mod tests {
     fn rejects_empty_output() {
         let err = parse_usage_json("").expect_err("empty output should fail");
         assert_eq!(err.exit_code(), 254);
+    }
+
+    #[test]
+    fn falls_back_to_unknown_slug_for_non_ascii_group_name() {
+        let sample = json!({
+            "status": "SUCCESS",
+            "command": {
+                "data": {
+                    "groups": [
+                        {
+                            "name": "\u{2605}\u{2606}",
+                            "buckets": [
+                                {
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.6
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        })
+        .to_string();
+        let parsed = parse_usage_json(&sample).expect("parse should succeed");
+        assert_eq!(parsed.windows[0].period_type, "unknown_weekly");
     }
 }

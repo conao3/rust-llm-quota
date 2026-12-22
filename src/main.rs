@@ -6,14 +6,17 @@ mod process;
 mod providers;
 mod time;
 
+use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use serde::Serialize;
 use serde_json::{Value, to_value};
-use tokio::task::JoinSet;
+use tokio::sync::Semaphore;
+use tokio::task::{Id, JoinError, JoinSet};
 
 use crate::discovery::{
     DiscoveredBinary, discover_binaries, parse_binary_spec, path_dirs, resolve_explicit_in_paths,
@@ -25,6 +28,7 @@ use crate::providers::{Provider, UsageWindow, fetch_quota};
 use crate::time::now_iso8601;
 
 const DEFAULT_TIMEOUT_SECS: u64 = 20;
+const MAX_CONCURRENT_FETCHES: usize = 8;
 
 #[derive(Parser)]
 #[command(
@@ -232,6 +236,35 @@ async fn run_single(provider: Provider, args: SingleUsageArgs, debug: bool) -> R
     Ok(Response::success(value))
 }
 
+fn resolve_joined_worker(
+    joined: std::result::Result<(Id, (usize, ListUsageEntry)), JoinError>,
+    task_meta: &mut HashMap<Id, (usize, DiscoveredBinary)>,
+) -> Result<(usize, ListUsageEntry)> {
+    match joined {
+        Ok((id, item)) => {
+            task_meta.remove(&id);
+            Ok(item)
+        }
+        Err(join_error) => {
+            let id = join_error.id();
+            if let Some((index, target)) = task_meta.remove(&id) {
+                let err = other("worker task failed");
+                Ok((
+                    index,
+                    ListUsageEntry::failed(
+                        target.provider,
+                        target.name,
+                        Some(target.path.display().to_string()),
+                        &err,
+                    ),
+                ))
+            } else {
+                Err(other(format!("worker task failed: {join_error}")))
+            }
+        }
+    }
+}
+
 async fn run_list_usages(
     providers: &[Provider],
     binaries: &[String],
@@ -279,9 +312,14 @@ async fn run_list_usages(
     };
 
     let no_resolved_explicit_targets = !binaries.is_empty() && targets.is_empty();
+    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_FETCHES));
     let mut join_set = JoinSet::new();
+    let mut task_meta = HashMap::with_capacity(targets.len());
     for (index, target) in targets {
-        join_set.spawn(async move {
+        let sem = Arc::clone(&semaphore);
+        let meta_target = target.clone();
+        let abort_handle = join_set.spawn(async move {
+            let _permit = sem.acquire_owned().await;
             let outcome = fetch_quota(
                 target.provider,
                 &target.name,
@@ -312,13 +350,11 @@ async fn run_list_usages(
             };
             (index, entry)
         });
+        task_meta.insert(abort_handle.id(), (index, meta_target));
     }
 
-    while let Some(joined) = join_set.join_next().await {
-        match joined {
-            Ok(item) => indexed.push(item),
-            Err(error) => return Err(other(format!("worker task failed: {error}"))),
-        }
+    while let Some(joined) = join_set.join_next_with_id().await {
+        indexed.push(resolve_joined_worker(joined, &mut task_meta)?);
     }
     indexed.sort_by_key(|(index, _)| *index);
     let results: Vec<ListUsageEntry> = indexed.into_iter().map(|(_, entry)| entry).collect();
@@ -605,5 +641,55 @@ mod tests {
             }
             _ => panic!("unexpected command"),
         }
+    }
+
+    #[tokio::test]
+    async fn converts_panicking_worker_into_failed_row_without_losing_siblings() {
+        let mut join_set: JoinSet<(usize, ListUsageEntry)> = JoinSet::new();
+        let mut task_meta = HashMap::new();
+
+        let ok_target = DiscoveredBinary {
+            provider: Provider::Codex,
+            name: "codex".to_string(),
+            path: "/usr/local/bin/codex".into(),
+        };
+        let ok_handle = join_set.spawn(async {
+            (
+                0,
+                ListUsageEntry {
+                    provider: "codex".to_string(),
+                    binary: "codex".to_string(),
+                    binary_path: Some("/usr/local/bin/codex".to_string()),
+                    status: "ok",
+                    plan: None,
+                    windows: Some(Vec::new()),
+                    raw: None,
+                    error: None,
+                    exit_code: 0,
+                },
+            )
+        });
+        task_meta.insert(ok_handle.id(), (0, ok_target));
+
+        let bad_target = DiscoveredBinary {
+            provider: Provider::Grok,
+            name: "grok".to_string(),
+            path: "/usr/local/bin/grok".into(),
+        };
+        let bad_handle = join_set.spawn(async {
+            panic!("simulated worker panic");
+        });
+        task_meta.insert(bad_handle.id(), (1, bad_target));
+
+        let mut rows = Vec::new();
+        while let Some(joined) = join_set.join_next_with_id().await {
+            rows.push(resolve_joined_worker(joined, &mut task_meta).expect("recover panic"));
+        }
+        rows.sort_by_key(|(idx, _)| *idx);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].1.status, "ok");
+        assert_eq!(rows[1].1.status, "error");
+        assert_eq!(rows[1].1.exit_code, 255);
+        assert_eq!(rows[1].1.error.as_deref(), Some("worker task failed"));
     }
 }

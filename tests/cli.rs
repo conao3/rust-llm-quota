@@ -307,6 +307,20 @@ printf '%s\n' '{"type":"control_response","response":{"subtype":"success","reque
         0,
     );
     assert_eq!(value["Windows"][0]["UsedPercent"], 20.0);
+
+    let cwd = sandbox.root.path();
+    let missing_tmp = cwd.join("missing-tmpdir");
+    let missing_tmp_out = Command::new(env!("CARGO_BIN_EXE_llm-quota"))
+        .current_dir(cwd)
+        .env_clear()
+        .env("HOME", cwd)
+        .env("TMPDIR", &missing_tmp)
+        .env("PATH", cwd)
+        .args(["usage", "get-claude-usage"])
+        .output()
+        .expect("run llm-quota with missing TMPDIR");
+    let value = json(&missing_tmp_out, 0);
+    assert_eq!(value["Windows"][0]["UsedPercent"], 20.0);
 }
 
 #[test]
