@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use tokio::process::Command;
 
 use crate::error::{Result, target};
-use crate::process::run_json_line_exchange;
+use crate::process::{check_jsonrpc_early_error, run_json_line_exchange};
 use crate::providers::{ProviderFetchResult, UsageWindow};
 
 pub async fn fetch(
@@ -46,11 +46,20 @@ pub async fn fetch(
 
     let label = format!("{} get_usage", binary_path.display());
     let envelope = run_json_line_exchange(command, &requests, timeout, debug, &label, |value| {
-        value.get("type").and_then(Value::as_str) == Some("control_response")
-            && value
+        check_jsonrpc_early_error(value, "claude")?;
+        if value.get("type").and_then(Value::as_str) == Some("control_response") {
+            let request_id = value
                 .pointer("/response/request_id")
-                .and_then(Value::as_str)
-                == Some("2")
+                .and_then(Value::as_str);
+            let subtype = value.pointer("/response/subtype").and_then(Value::as_str);
+            if request_id == Some("1") && subtype != Some("success") {
+                return Err(target("claude CLI rejected initialize"));
+            }
+            if request_id == Some("2") {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     })
     .await?;
 

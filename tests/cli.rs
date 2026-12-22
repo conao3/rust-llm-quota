@@ -370,3 +370,90 @@ fn reaps_grandchild_processes_on_completion_timeout_and_sigterm() {
     assert_eq!(status.code(), Some(128 + libc::SIGTERM));
     assert_pid_gone(grandchild_pid);
 }
+
+#[test]
+fn streaming_initialize_errors_fail_immediately_without_leaking_payloads() {
+    let sandbox = Sandbox::new();
+    sandbox.stub(
+        "codex",
+        r#"IFS= read -r init || exit 9
+printf '%s\n' '{"id":1,"error":{"code":-32600,"message":"FAKE_PRIVATE"}}'
+while IFS= read -r line; do :; done"#,
+    );
+    let started = std::time::Instant::now();
+    error(
+        &sandbox.run(&["usage", "get-codex-usage", "--timeout-secs", "10"]),
+        254,
+        "codex CLI rejected initialize",
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+
+    sandbox.stub(
+        "grok",
+        r#"IFS= read -r init || exit 9
+printf '%s\n' '{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"FAKE_PRIVATE"}}'
+while IFS= read -r line; do :; done"#,
+    );
+    error(
+        &sandbox.run(&["usage", "get-grok-usage", "--timeout-secs", "10"]),
+        254,
+        "grok CLI rejected request (JSON-RPC error)",
+    );
+
+    sandbox.stub(
+        "claude",
+        r#"IFS= read -r init || exit 9
+printf '%s\n' '{"type":"control_response","response":{"subtype":"error","request_id":"1","error":"FAKE_PRIVATE"}}'
+while IFS= read -r line; do :; done"#,
+    );
+    error(
+        &sandbox.run(&["usage", "get-claude-usage", "--timeout-secs", "10"]),
+        254,
+        "claude CLI rejected initialize",
+    );
+}
+
+#[test]
+fn streaming_limits_and_early_exit_status_diagnostics() {
+    let sandbox = Sandbox::new();
+    sandbox.stub(
+        "codex",
+        r#"n=0
+while [ "$n" -lt 4105 ]; do
+    printf '%s\n' '{"method":"noise","secret":"FAKE_PRIVATE"}'
+    n=$((n + 1))
+done"#,
+    );
+    error(
+        &sandbox.run(&["usage", "get-codex-usage", "--timeout-secs", "10"]),
+        254,
+        "exceeded 4096 ignored lines",
+    );
+
+    sandbox.stub("claude", "printf 'FAKE_PRIVATE\\n' >&2\nexit 2");
+    let result = sandbox.run(&["--debug", "usage", "get-claude-usage"]);
+    error(&result, 254, "exit status: 2");
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("stderr_bytes=13"), "{stderr}");
+    assert!(stderr.contains("stderr_lines=1"), "{stderr}");
+
+    sandbox.stub(
+        "codex",
+        r#"chunk=x
+n=0
+while [ "$n" -lt 19 ]; do
+    chunk=$chunk$chunk
+    n=$((n + 1))
+done
+i=0
+while [ "$i" -lt 34 ]; do
+    printf '{"pad":"%s"}\n' "$chunk"
+    i=$((i + 1))
+done"#,
+    );
+    error(
+        &sandbox.run(&["usage", "get-codex-usage", "--timeout-secs", "10"]),
+        254,
+        "stdout exceeded 16777216 bytes",
+    );
+}

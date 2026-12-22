@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use tokio::process::Command;
 
 use crate::error::{Result, target};
-use crate::process::run_json_line_exchange;
+use crate::process::{check_jsonrpc_early_error, run_json_line_exchange};
 use crate::providers::{ProviderFetchResult, UsageWindow};
 
 pub async fn fetch(
@@ -42,8 +42,9 @@ pub async fn fetch(
 
     let label = format!("{} agent stdio", binary_path.display());
     let envelope = run_json_line_exchange(command, &requests, timeout, debug, &label, |value| {
-        value.get("id").and_then(Value::as_i64) == Some(2)
-            && (value.get("result").is_some() || value.get("error").is_some())
+        check_jsonrpc_early_error(value, "grok")?;
+        Ok(value.get("id").and_then(Value::as_i64) == Some(2)
+            && (value.get("result").is_some() || value.get("error").is_some()))
     })
     .await?;
 

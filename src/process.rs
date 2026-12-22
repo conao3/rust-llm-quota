@@ -2,9 +2,10 @@
 use std::collections::HashSet;
 use std::io;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 #[cfg(unix)]
 use std::sync::{LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
@@ -14,6 +15,9 @@ use crate::error::{Result, other, target};
 
 const MAX_STDOUT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
+const MAX_STREAM_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+const MAX_IGNORED_FRAMES: usize = 4096;
+const EXIT_STATUS_GRACE: Duration = Duration::from_millis(200);
 
 #[cfg(unix)]
 static ACTIVE_PGIDS: LazyLock<Mutex<HashSet<i32>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
@@ -142,12 +146,44 @@ fn timed_out(label: &str, duration: Duration) -> crate::error::Error {
     target(format!("{label} timed out after {}s", duration.as_secs()))
 }
 
-async fn drain_stderr(mut stderr: impl AsyncRead + Unpin, label: &str) -> Result<()> {
+#[derive(Default)]
+struct StderrTracker {
+    bytes: AtomicUsize,
+    lines: AtomicUsize,
+    trailing_unterminated: AtomicBool,
+}
+
+impl StderrTracker {
+    fn snapshot(&self) -> (usize, usize) {
+        let bytes = self.bytes.load(Ordering::Relaxed);
+        let lines = self.lines.load(Ordering::Relaxed)
+            + usize::from(self.trailing_unterminated.load(Ordering::Relaxed));
+        (bytes, lines)
+    }
+}
+
+async fn drain_stderr(
+    stderr: &mut (impl AsyncRead + Unpin),
+    label: &str,
+    tracker: &StderrTracker,
+) -> Result<()> {
     // Keep the provider's pipe writable without retaining potentially sensitive text.
-    tokio::io::copy(&mut stderr, &mut tokio::io::sink())
-        .await
-        .map_err(|error| target(format!("failed reading {label} stderr: {error}")))?;
-    Ok(())
+    let mut buf = [0u8; 8192];
+    loop {
+        let read = stderr
+            .read(&mut buf)
+            .await
+            .map_err(|error| target(format!("failed reading {label} stderr: {error}")))?;
+        if read == 0 {
+            return Ok(());
+        }
+        tracker.bytes.fetch_add(read, Ordering::Relaxed);
+        let newlines = buf[..read].iter().filter(|&&b| b == b'\n').count();
+        tracker.lines.fetch_add(newlines, Ordering::Relaxed);
+        tracker
+            .trailing_unterminated
+            .store(buf[read - 1] != b'\n', Ordering::Relaxed);
+    }
 }
 
 pub async fn run_command_stdout(
@@ -169,11 +205,12 @@ pub async fn run_command_stdout(
         .stdout
         .take()
         .ok_or_else(|| other(format!("missing stdout pipe for {label}")))?;
-    let stderr = guard
+    let mut stderr = guard
         .child
         .stderr
         .take()
         .ok_or_else(|| other(format!("missing stderr pipe for {label}")))?;
+    let stderr_tracker = StderrTracker::default();
 
     let outcome = timeout(timeout_duration, async {
         tokio::try_join!(
@@ -198,7 +235,7 @@ pub async fn run_command_stdout(
                 }
                 Ok(bytes)
             },
-            drain_stderr(stderr, label),
+            drain_stderr(&mut stderr, label, &stderr_tracker),
         )
     })
     .await;
@@ -219,8 +256,9 @@ pub async fn run_command_stdout(
     };
 
     if debug {
+        let (stderr_bytes, stderr_lines) = stderr_tracker.snapshot();
         eprintln!(
-            "[debug] {label} exit={status} stdout_bytes={}",
+            "[debug] {label} exit={status} stdout_bytes={} stderr_bytes={stderr_bytes} stderr_lines={stderr_lines}",
             stdout.len()
         );
     }
@@ -261,6 +299,32 @@ async fn read_frame(
     }
 }
 
+pub fn check_jsonrpc_early_error(value: &serde_json::Value, provider: &str) -> Result<()> {
+    if !value.get("error").is_some_and(|err| !err.is_null()) {
+        return Ok(());
+    }
+    match value.get("id") {
+        Some(serde_json::Value::Number(num)) if num.as_i64() == Some(1) => {
+            Err(target(format!("{provider} CLI rejected initialize")))
+        }
+        Some(serde_json::Value::String(id)) if id == "1" => {
+            Err(target(format!("{provider} CLI rejected initialize")))
+        }
+        Some(serde_json::Value::Null) => Err(target(format!(
+            "{provider} CLI rejected request (JSON-RPC error)"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+enum StreamFailure {
+    Closed {
+        ignored: usize,
+        write_error: Option<io::Error>,
+    },
+    Protocol(crate::error::Error),
+}
+
 pub async fn run_json_line_exchange<F>(
     mut command: Command,
     requests: &[String],
@@ -270,7 +334,7 @@ pub async fn run_json_line_exchange<F>(
     mut matcher: F,
 ) -> Result<serde_json::Value>
 where
-    F: FnMut(&serde_json::Value) -> bool,
+    F: FnMut(&serde_json::Value) -> Result<bool>,
 {
     apply_parent_death_signal(&mut command);
     command
@@ -290,58 +354,173 @@ where
         .stdout
         .take()
         .ok_or_else(|| other(format!("missing stdout pipe for {label}")))?;
-    let stderr = guard
+    let mut stderr = guard
         .child
         .stderr
         .take()
         .ok_or_else(|| other(format!("missing stderr pipe for {label}")))?;
+    let stderr_tracker = StderrTracker::default();
+    let started = Instant::now();
 
-    let exchange = async {
-        let mut reader = BufReader::new(stdout);
-        let mut frame = Vec::new();
-        let mut ignored = 0usize;
-        let write_requests = async {
-            for request in requests {
-                stdin.write_all(request.as_bytes()).await?;
-                stdin.write_all(b"\n").await?;
-            }
-            stdin.flush().await
-        };
-        let read_response = async {
-            while read_frame(&mut reader, &mut frame, label).await? {
-                if let Ok(value) = serde_json::from_slice(&frame)
-                    && matcher(&value)
-                {
-                    if debug {
-                        eprintln!("[debug] {label} matched response; skipped {ignored} lines");
-                    }
-                    return Ok(value);
+    let mut stderr_eof = false;
+    let outcome = {
+        let exchange = async {
+            let mut reader = BufReader::new(stdout);
+            let mut frame = Vec::new();
+            let mut write_done = false;
+            let mut write_error: Option<io::Error> = None;
+
+            let write_requests = async {
+                for request in requests {
+                    stdin.write_all(request.as_bytes()).await?;
+                    stdin.write_all(b"\n").await?;
                 }
-                ignored += 1;
-            }
-            Err(target(format!(
-                "{label} closed stdout before returning a response ({ignored} lines skipped)"
-            )))
-        };
-        let (_, response) = tokio::try_join!(
-            async {
-                write_requests
+                stdin.flush().await
+            };
+            let read_response = async {
+                let mut ignored = 0usize;
+                let mut total_bytes = 0usize;
+                while read_frame(&mut reader, &mut frame, label)
                     .await
-                    .map_err(|error| target(format!("failed writing to {label} stdin: {error}")))
-            },
-            read_response,
-        )?;
-        Ok(response)
+                    .map_err(StreamFailure::Protocol)?
+                {
+                    total_bytes = total_bytes.saturating_add(frame.len());
+                    if total_bytes > MAX_STREAM_TOTAL_BYTES {
+                        return Err(StreamFailure::Protocol(target(format!(
+                            "{label} stdout exceeded {MAX_STREAM_TOTAL_BYTES} bytes"
+                        ))));
+                    }
+                    if let Ok(value) = serde_json::from_slice(&frame)
+                        && matcher(&value).map_err(StreamFailure::Protocol)?
+                    {
+                        return Ok(Ok((value, ignored)));
+                    }
+                    ignored += 1;
+                    if ignored > MAX_IGNORED_FRAMES {
+                        return Err(StreamFailure::Protocol(target(format!(
+                            "{label} exceeded {MAX_IGNORED_FRAMES} ignored lines without returning a response"
+                        ))));
+                    }
+                }
+                Ok(Err(ignored))
+            };
+            tokio::pin!(write_requests);
+            tokio::pin!(read_response);
+            let read_outcome = loop {
+                tokio::select! {
+                    res = &mut read_response => break res,
+                    res = &mut write_requests, if !write_done => {
+                        write_done = true;
+                        if let Err(err) = res {
+                            write_error = Some(err);
+                        }
+                    }
+                }
+            };
+            match read_outcome? {
+                Ok(matched) => Ok(matched),
+                Err(ignored) => Err(StreamFailure::Closed {
+                    ignored,
+                    write_error,
+                }),
+            }
+        };
+        tokio::pin!(exchange);
+        timeout(timeout_duration, async {
+            loop {
+                tokio::select! {
+                    result = &mut exchange => break result,
+                    res = drain_stderr(&mut stderr, label, &stderr_tracker), if !stderr_eof => {
+                        stderr_eof = true;
+                        if let Err(error) = res {
+                            break Err(StreamFailure::Protocol(error));
+                        }
+                    }
+                }
+            }
+        })
+        .await
     };
-    let outcome = timeout(timeout_duration, async {
-        tokio::select! {
-            result = exchange => result,
-            Err(error) = drain_stderr(stderr, label) => Err(error),
-        }
-    })
-    .await;
 
     drop(stdin);
-    guard.terminate().await;
-    outcome.unwrap_or_else(|_| Err(timed_out(label, timeout_duration)))
+    match outcome {
+        Ok(Ok((value, ignored))) => {
+            if debug {
+                let (stderr_bytes, stderr_lines) = stderr_tracker.snapshot();
+                eprintln!(
+                    "[debug] {label} matched response; skipped {ignored} lines stderr_bytes={stderr_bytes} stderr_lines={stderr_lines}"
+                );
+            }
+            guard.terminate().await;
+            Ok(value)
+        }
+        Err(_) => {
+            if debug {
+                let (stderr_bytes, stderr_lines) = stderr_tracker.snapshot();
+                eprintln!(
+                    "[debug] {label} timed out stderr_bytes={stderr_bytes} stderr_lines={stderr_lines}"
+                );
+            }
+            guard.terminate().await;
+            Err(timed_out(label, timeout_duration))
+        }
+        Ok(Err(failure)) => {
+            let mut exit_status = guard.child.try_wait().ok().flatten();
+            if matches!(failure, StreamFailure::Closed { .. }) {
+                let grace = timeout_duration
+                    .saturating_sub(started.elapsed())
+                    .min(EXIT_STATUS_GRACE);
+                let _ = timeout(grace, async {
+                    let wait_child = async {
+                        if exit_status.is_none() {
+                            exit_status = guard.child.wait().await.ok();
+                        }
+                    };
+                    let wait_stderr = async {
+                        if !stderr_eof {
+                            let _ = drain_stderr(&mut stderr, label, &stderr_tracker).await;
+                        }
+                    };
+                    tokio::join!(wait_child, wait_stderr);
+                })
+                .await;
+            }
+            if debug {
+                let (stderr_bytes, stderr_lines) = stderr_tracker.snapshot();
+                match exit_status {
+                    Some(status) => eprintln!(
+                        "[debug] {label} failed exit={status} stderr_bytes={stderr_bytes} stderr_lines={stderr_lines}"
+                    ),
+                    None => eprintln!(
+                        "[debug] {label} failed stderr_bytes={stderr_bytes} stderr_lines={stderr_lines}"
+                    ),
+                }
+            }
+            guard.terminate().await;
+            match failure {
+                StreamFailure::Protocol(error) => match exit_status {
+                    Some(status) if !status.success() => {
+                        Err(target(format!("{error} (exited with {status})")))
+                    }
+                    _ => Err(error),
+                },
+                StreamFailure::Closed {
+                    ignored,
+                    write_error,
+                } => {
+                    if let Some(status) = exit_status {
+                        Err(target(format!(
+                            "{label} exited with {status} before returning a response ({ignored} lines skipped)"
+                        )))
+                    } else if let Some(error) = write_error {
+                        Err(target(format!("failed writing to {label} stdin: {error}")))
+                    } else {
+                        Err(target(format!(
+                            "{label} closed stdout before returning a response ({ignored} lines skipped)"
+                        )))
+                    }
+                }
+            }
+        }
+    }
 }
