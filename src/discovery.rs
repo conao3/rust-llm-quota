@@ -18,7 +18,11 @@ pub struct DiscoveredBinary {
 
 pub fn matches_provider_name(provider: Provider, name: &str) -> bool {
     let base = provider.default_binary_name();
-    name == base || name.starts_with(&format!("{base}."))
+    name == base
+        || name
+            .strip_prefix(base)
+            .and_then(|rest| rest.strip_prefix('.'))
+            .is_some_and(|suffix| !suffix.is_empty())
 }
 
 pub fn infer_provider(name: &str) -> Option<Provider> {
@@ -210,17 +214,55 @@ pub fn resolve_single_in_paths(
     )))
 }
 
+fn decode_env_override(
+    var_name: &str,
+    value: Option<std::ffi::OsString>,
+) -> Result<Option<String>> {
+    match value {
+        None => Ok(None),
+        Some(raw) => raw.into_string().map(Some).map_err(|_| {
+            other(format!(
+                "environment variable {var_name} is not valid UTF-8"
+            ))
+        }),
+    }
+}
+
 pub fn resolve_single_binary(
     provider: Provider,
     explicit: Option<&str>,
 ) -> Result<DiscoveredBinary> {
-    let env_override = env::var(provider.env_override_var()).ok();
-    resolve_single_in_paths(provider, explicit, env_override.as_deref(), &path_dirs())
+    let dirs = path_dirs();
+    if explicit.is_some() {
+        return resolve_single_in_paths(provider, explicit, None, &dirs);
+    }
+    let var_name = provider.env_override_var();
+    let env_override = decode_env_override(var_name, env::var_os(var_name))?;
+    resolve_single_in_paths(provider, None, env_override.as_deref(), &dirs)
+}
+
+fn looks_like_provider_prefix(prefix: &str, rest: &str) -> bool {
+    if prefix.is_empty()
+        || prefix.contains('/')
+        || prefix.contains('\\')
+        || prefix.contains(std::path::MAIN_SEPARATOR)
+    {
+        return false;
+    }
+    if prefix.len() == 1
+        && prefix.as_bytes()[0].is_ascii_alphabetic()
+        && (rest.starts_with('/') || rest.starts_with('\\'))
+    {
+        return false;
+    }
+    true
 }
 
 pub fn parse_binary_spec(spec: &str) -> Result<(Provider, &str)> {
     let trimmed = spec.trim();
-    if let Some((provider_str, binary)) = trimmed.split_once(':') {
+    if let Some((provider_str, binary)) = trimmed.split_once(':')
+        && looks_like_provider_prefix(provider_str, binary)
+    {
         let provider = match provider_str {
             "antigravity" | "agy" => Provider::Antigravity,
             "claude" => Provider::Claude,
@@ -325,5 +367,35 @@ mod tests {
         assert_eq!(err.exit_code(), 255);
         assert!(err.message().contains("agy.agent001"));
         assert!(err.message().contains("agy.agent002"));
+    }
+
+    #[test]
+    fn skips_trailing_dot_names_and_handles_colon_paths() {
+        assert!(!matches_provider_name(Provider::Antigravity, "agy."));
+        assert!(matches_provider_name(Provider::Antigravity, "agy.1"));
+
+        assert_eq!(
+            parse_binary_spec("/tmp/dir:1/agy.agent001").expect("colon path"),
+            (Provider::Antigravity, "/tmp/dir:1/agy.agent001")
+        );
+        assert_eq!(
+            parse_binary_spec("agy:/tmp/dir:1/custom").expect("prefixed colon path"),
+            (Provider::Antigravity, "/tmp/dir:1/custom")
+        );
+        let unknown = parse_binary_spec("openai:foo").expect_err("unknown prefix");
+        assert_eq!(unknown.exit_code(), 252);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_non_utf8_env_override() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let bad = OsStr::from_bytes(b"agy.\xff").to_os_string();
+        let err = decode_env_override("LLM_QUOTA_AGY_BIN", Some(bad))
+            .expect_err("non-UTF-8 env var should fail");
+        assert_eq!(err.exit_code(), 255);
+        assert!(err.message().contains("LLM_QUOTA_AGY_BIN"));
     }
 }

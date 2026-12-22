@@ -1,31 +1,86 @@
-use std::{ffi::OsString, fs};
+use std::ffi::OsString;
+use std::fs::File;
+use std::io::{self, Read};
 
 use clap::{Arg, Command, builder::ValueRange};
 
 use crate::error::{Result, parameter};
 
-fn expand_file_value(token: &str) -> Result<String> {
+const MAX_PARAMFILE_BYTES: usize = 64 * 1024;
+
+fn strip_single_trailing_newline(mut content: String) -> String {
+    if content.ends_with("\r\n") {
+        content.truncate(content.len() - 2);
+    } else if content.ends_with('\n') {
+        content.truncate(content.len() - 1);
+    }
+    content
+}
+
+fn read_bounded_param(reader: &mut impl Read, value: &str) -> Result<String> {
+    let mut bytes = Vec::new();
+    reader
+        .take((MAX_PARAMFILE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|error| {
+            parameter(format!(
+                "Error parsing parameter: Unable to load paramfile {value}: {error}"
+            ))
+        })?;
+    if bytes.len() > MAX_PARAMFILE_BYTES {
+        return Err(parameter(format!(
+            "Error parsing parameter: Paramfile {value} exceeded {MAX_PARAMFILE_BYTES} bytes"
+        )));
+    }
+    let content = String::from_utf8(bytes).map_err(|error| {
+        parameter(format!(
+            "Error parsing parameter: Unable to load paramfile {value}: {error}"
+        ))
+    })?;
+    Ok(strip_single_trailing_newline(content))
+}
+
+fn expand_file_value(
+    token: &str,
+    stdin_consumed: &mut bool,
+    stdin: &mut impl Read,
+) -> Result<String> {
     let (prefix, value) = match token.split_once('=') {
         Some((name, value)) if name.starts_with("--") => (format!("{name}="), value),
         _ => (String::new(), token),
     };
     match value.strip_prefix("file://") {
+        Some("/dev/stdin") => {
+            if *stdin_consumed {
+                return Err(parameter(
+                    "Error parsing parameter: file:///dev/stdin cannot be used more than once",
+                ));
+            }
+            *stdin_consumed = true;
+            let content = read_bounded_param(stdin, value)?;
+            Ok(format!("{prefix}{content}"))
+        }
         Some(path) => {
-            let content = fs::read_to_string(path).map_err(|error| {
+            let mut file = File::open(path).map_err(|error| {
                 parameter(format!(
                     "Error parsing parameter: Unable to load paramfile {value}: {error}"
                 ))
             })?;
+            let content = read_bounded_param(&mut file, value)?;
             Ok(format!("{prefix}{content}"))
         }
         None => Ok(token.to_string()),
     }
 }
 
-fn find_long<'a>(command: &'a Command, name: &str) -> Option<&'a Arg> {
+fn find_long<'a>(root: &'a Command, command: &'a Command, name: &str) -> Option<&'a Arg> {
     command
         .get_arguments()
         .find(|arg| arg.get_long() == Some(name))
+        .or_else(|| {
+            root.get_arguments()
+                .find(|arg| arg.is_global_set() && arg.get_long() == Some(name))
+        })
 }
 
 fn value_range(arg: &Arg) -> ValueRange {
@@ -40,16 +95,29 @@ fn value_range(arg: &Arg) -> ValueRange {
 
 /// Expands `file://` values and rewrites a trailing `help` on an operation into `--help`.
 pub fn prepare(root: &Command, raw: Vec<OsString>) -> Result<Vec<String>> {
-    let mut argv = Vec::new();
+    prepare_with_stdin(root, raw, &mut io::stdin().lock())
+}
+
+fn prepare_with_stdin(
+    root: &Command,
+    raw: Vec<OsString>,
+    stdin: &mut impl Read,
+) -> Result<Vec<String>> {
+    let mut argv = Vec::with_capacity(raw.len());
+    let mut after_double_dash = false;
+    let mut stdin_consumed = false;
     for token in raw {
         let token = token
             .into_string()
             .map_err(|token| parameter(format!("argument is not UTF-8: {token:?}")))?;
-        argv.push(if argv.is_empty() {
-            token
+        if argv.is_empty() || after_double_dash {
+            argv.push(token);
+        } else if token == "--" {
+            after_double_dash = true;
+            argv.push(token);
         } else {
-            expand_file_value(&token)?
-        });
+            argv.push(expand_file_value(&token, &mut stdin_consumed, stdin)?);
+        }
     }
 
     let mut command = root;
@@ -61,13 +129,20 @@ pub fn prepare(root: &Command, raw: Vec<OsString>) -> Result<Vec<String>> {
             break;
         }
         if let Some(name) = token.strip_prefix("--") {
-            if let Some(arg) = find_long(command, name) {
+            if !name.contains('=')
+                && let Some(arg) = find_long(root, command, name)
+            {
                 let range = value_range(arg);
+                let is_leaf_operation = !command.has_subcommands() && !path.is_empty();
                 let mut taken = 0;
                 while range.takes_values()
                     && index + 1 < argv.len()
                     && taken < range.max_values()
                     && !argv[index + 1].starts_with("--")
+                    && !(is_leaf_operation
+                        && taken >= range.min_values()
+                        && index + 2 == argv.len()
+                        && argv[index + 1] == "help")
                     && (range.min_values() > 0
                         || arg
                             .get_possible_values()
@@ -82,11 +157,163 @@ pub fn prepare(root: &Command, raw: Vec<OsString>) -> Result<Vec<String>> {
             if let Some(subcommand) = command.find_subcommand(&token) {
                 command = subcommand;
                 path.push(token);
-            } else if token == "help" && !command.has_subcommands() && !path.is_empty() {
+            } else if token == "help"
+                && !command.has_subcommands()
+                && !path.is_empty()
+                && index + 1 == argv.len()
+            {
                 argv[index] = "--help".to_string();
             }
         }
         index += 1;
     }
     Ok(argv)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+    use std::io::Cursor;
+
+    fn run_prepare(args: &[&str], stdin_data: &[u8]) -> Result<Vec<String>> {
+        let root = crate::Cli::command();
+        let raw = args.iter().map(OsString::from).collect();
+        let mut cursor = Cursor::new(stdin_data);
+        prepare_with_stdin(&root, raw, &mut cursor)
+    }
+
+    #[test]
+    fn rewrites_trailing_operation_help_and_preserves_option_values() {
+        let cases: &[(&[&str], &[&str])] = &[
+            (
+                &["llm-quota", "usage", "get-codex-usage", "help"],
+                &["llm-quota", "usage", "get-codex-usage", "--help"],
+            ),
+            (
+                &["llm-quota", "usage", "get-codex-usage", "help", "extra"],
+                &["llm-quota", "usage", "get-codex-usage", "help", "extra"],
+            ),
+            (
+                &["llm-quota", "usage", "get-codex-usage", "--binary", "help"],
+                &["llm-quota", "usage", "get-codex-usage", "--binary", "help"],
+            ),
+            (
+                &[
+                    "llm-quota",
+                    "usage",
+                    "list-usages",
+                    "--providers",
+                    "antigravity",
+                    "help",
+                ],
+                &[
+                    "llm-quota",
+                    "usage",
+                    "list-usages",
+                    "--providers",
+                    "antigravity",
+                    "--help",
+                ],
+            ),
+            (
+                &[
+                    "llm-quota",
+                    "usage",
+                    "list-usages",
+                    "--binaries",
+                    "a",
+                    "help",
+                ],
+                &[
+                    "llm-quota",
+                    "usage",
+                    "list-usages",
+                    "--binaries",
+                    "a",
+                    "--help",
+                ],
+            ),
+            (
+                &["llm-quota", "usage", "list-usages", "--binaries", "help"],
+                &["llm-quota", "usage", "list-usages", "--binaries", "help"],
+            ),
+            (
+                &[
+                    "llm-quota",
+                    "usage",
+                    "--output",
+                    "table",
+                    "get-antigravity-usage",
+                    "help",
+                ],
+                &[
+                    "llm-quota",
+                    "usage",
+                    "--output",
+                    "table",
+                    "get-antigravity-usage",
+                    "--help",
+                ],
+            ),
+            (
+                &[
+                    "llm-quota",
+                    "usage",
+                    "--output=table",
+                    "get-antigravity-usage",
+                    "help",
+                ],
+                &[
+                    "llm-quota",
+                    "usage",
+                    "--output=table",
+                    "get-antigravity-usage",
+                    "--help",
+                ],
+            ),
+        ];
+
+        for (input, expected) in cases {
+            let actual = run_prepare(input, b"").expect("prepare should succeed");
+            assert_eq!(actual, *expected, "input: {input:?}");
+        }
+    }
+
+    #[test]
+    fn expands_paramfiles_and_stdin_with_bounds_and_double_dash_stop() {
+        let stdin_uri = concat!("file:", "//", "/dev/stdin");
+        let expanded = run_prepare(
+            &[
+                "llm-quota",
+                "usage",
+                "get-codex-usage",
+                "--binary",
+                stdin_uri,
+            ],
+            b"codex.agent001\r\n",
+        )
+        .expect("stdin paramfile");
+        assert_eq!(expanded[4], "codex.agent001");
+
+        let dup_err = run_prepare(&["llm-quota", stdin_uri, stdin_uri], b"x\n")
+            .expect_err("duplicate stdin paramfile should fail");
+        assert_eq!(dup_err.exit_code(), 252);
+
+        let oversized = vec![b'a'; MAX_PARAMFILE_BYTES + 1];
+        let size_err = run_prepare(&["llm-quota", stdin_uri], &oversized)
+            .expect_err("oversized paramfile should fail");
+        assert_eq!(size_err.exit_code(), 252);
+        assert!(size_err.message().contains("exceeded"));
+
+        let missing_uri = concat!("file:", "//", "/nonexistent/llm-quota-paramfile");
+        let after_dash = run_prepare(&["llm-quota", "usage", "--", missing_uri, "help"], b"")
+            .expect("tokens after -- must not expand");
+        assert_eq!(after_dash[3], missing_uri);
+        assert_eq!(after_dash[4], "help");
+
+        let missing_err =
+            run_prepare(&["llm-quota", missing_uri], b"").expect_err("missing file should fail");
+        assert_eq!(missing_err.exit_code(), 252);
+    }
 }

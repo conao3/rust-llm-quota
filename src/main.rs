@@ -124,8 +124,11 @@ Environment Variables:
         #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "include_raw")]
         no_include_raw: bool,
         /// Exit nonzero if any binary fails or no targets match, after printing the report
-        #[arg(long)]
+        #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "no_strict")]
         strict: bool,
+        /// Exit zero even if individual binaries fail
+        #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "strict")]
+        no_strict: bool,
     },
 }
 
@@ -137,8 +140,11 @@ struct SingleUsageArgs {
     /// Timeout in seconds
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECS)]
     timeout_secs: u64,
+    /// Include raw provider payloads in the report
+    #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "no_include_raw")]
+    include_raw: bool,
     /// Exclude raw provider payloads from the report
-    #[arg(long)]
+    #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "include_raw")]
     no_include_raw: bool,
 }
 
@@ -219,7 +225,7 @@ async fn run_single(provider: Provider, args: SingleUsageArgs, debug: bool) -> R
         &resolved.path,
         timeout,
         debug,
-        !args.no_include_raw,
+        args.include_raw || !args.no_include_raw,
     )
     .await?;
     let value = to_value(report).map_err(|error| other(error.to_string()))?;
@@ -376,6 +382,7 @@ async fn dispatch(cli: Cli) -> Result<(&'static str, Response)> {
             include_raw,
             no_include_raw,
             strict,
+            no_strict,
         }) => Ok((
             "ListUsages",
             run_list_usages(
@@ -384,7 +391,7 @@ async fn dispatch(cli: Cli) -> Result<(&'static str, Response)> {
                 timeout_secs,
                 include_raw && !no_include_raw,
                 cli.debug,
-                strict,
+                strict && !no_strict,
             )
             .await?,
         )),
@@ -545,6 +552,56 @@ mod tests {
                 assert_eq!(providers, vec![Provider::Antigravity, Provider::Codex]);
                 assert_eq!(binaries, vec!["antigravity:agt.agent001", "codex.agent001"]);
                 assert!(include_raw);
+            }
+            _ => panic!("unexpected command"),
+        }
+    }
+
+    #[test]
+    fn symmetric_boolean_flags_follow_last_wins_precedence() {
+        let single_on = Cli::try_parse_from([
+            "llm-quota",
+            "usage",
+            "get-codex-usage",
+            "--no-include-raw",
+            "--include-raw",
+        ])
+        .expect("parse single");
+        match single_on.command {
+            Command::Usage(UsageCommand::GetCodexUsage(args)) => {
+                assert!(args.include_raw || !args.no_include_raw);
+            }
+            _ => panic!("unexpected command"),
+        }
+
+        let single_off = Cli::try_parse_from([
+            "llm-quota",
+            "usage",
+            "get-codex-usage",
+            "--include-raw",
+            "--no-include-raw",
+        ])
+        .expect("parse single");
+        match single_off.command {
+            Command::Usage(UsageCommand::GetCodexUsage(args)) => {
+                assert!(!(args.include_raw || !args.no_include_raw));
+            }
+            _ => panic!("unexpected command"),
+        }
+
+        let batch = Cli::try_parse_from([
+            "llm-quota",
+            "usage",
+            "list-usages",
+            "--strict",
+            "--no-strict",
+        ])
+        .expect("parse batch");
+        match batch.command {
+            Command::Usage(UsageCommand::ListUsages {
+                strict, no_strict, ..
+            }) => {
+                assert!(!(strict && !no_strict));
             }
             _ => panic!("unexpected command"),
         }

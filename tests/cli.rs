@@ -457,3 +457,75 @@ done"#,
         "stdout exceeded 16777216 bytes",
     );
 }
+
+#[test]
+fn cli_grammar_stdin_paramfile_flags_and_colon_paths_work_end_to_end() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let sandbox = Sandbox::new();
+    sandbox.stub("agy.", &format!("printf '%s\\n' '{USAGE_JSON}'"));
+    error(
+        &sandbox.run(&["usage", "get-antigravity-usage"]),
+        255,
+        "no antigravity CLI binary found",
+    );
+
+    let colon_dir = sandbox.root.path().join("dir:1");
+    fs::create_dir(&colon_dir).expect("create colon dir");
+    let colon_bin = colon_dir.join("agy.profile");
+    fs::write(
+        &colon_bin,
+        format!("#!/bin/sh\nprintf '%s\\n' '{USAGE_JSON}'\n"),
+    )
+    .expect("write colon stub");
+    fs::set_permissions(&colon_bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let timeout_file = sandbox.root.path().join("timeout.txt");
+    fs::write(&timeout_file, "5\n").expect("write timeout paramfile");
+    let timeout_uri = format!("{}{}", concat!("file:", "//"), timeout_file.display());
+    let stdin_uri = concat!("file:", "//", "/dev/stdin");
+
+    let cwd = sandbox.root.path();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_llm-quota"))
+        .current_dir(cwd)
+        .env_clear()
+        .env("HOME", cwd)
+        .env("TMPDIR", cwd.join("tmp"))
+        .env("PATH", cwd)
+        .args([
+            "usage",
+            "list-usages",
+            "--binaries",
+            stdin_uri,
+            "--timeout-secs",
+            &timeout_uri,
+            "--strict",
+            "--no-strict",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn llm-quota with stdin");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(format!("{}\n", colon_bin.display()).as_bytes())
+        .expect("write stdin");
+    let output = child.wait_with_output().expect("wait output");
+    let value = json(&output, 0);
+    assert_eq!(value["Results"][0]["Status"], "ok");
+    assert_eq!(value["Results"][0]["Binary"], "agy.profile");
+
+    let help_out = sandbox.run(&["usage", "list-usages", "--providers", "antigravity", "help"]);
+    assert_eq!(help_out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&help_out.stdout).contains("--no-strict"));
+
+    error(
+        &sandbox.run(&["usage", "get-antigravity-usage", "help", "extra"]),
+        252,
+        "unexpected argument",
+    );
+}
