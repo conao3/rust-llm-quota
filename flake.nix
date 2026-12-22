@@ -4,7 +4,10 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
     flake-parts.url = "github:hercules-ci/flake-parts";
-    treefmt-nix.url = "github:numtide/treefmt-nix";
+    treefmt-nix = {
+      url = "github:numtide/treefmt-nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
@@ -16,6 +19,8 @@
     flake-parts.lib.mkFlake { inherit inputs; } {
       systems = [
         "x86_64-linux"
+        "aarch64-linux"
+        "x86_64-darwin"
         "aarch64-darwin"
       ];
 
@@ -27,10 +32,8 @@
         }:
         let
           overlay = final: prev: {
-            rustc = prev.rustc;
-            cargo = prev.cargo;
-            clippy = prev.clippy;
-            rustfmt = prev.rustfmt;
+            # Rewrite crates.io API download URLs to static.crates.io so Nix
+            # sandboxed fetchurl avoids crates.io API redirects and rate limits.
             fetchurl =
               args:
               prev.fetchurl (
@@ -58,14 +61,28 @@
             programs.nixfmt.enable = true;
             programs.rustfmt.enable = true;
           };
+          crateSrc = pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = pkgs.lib.fileset.unions [
+              ./Cargo.toml
+              ./Cargo.lock
+              ./src
+              ./tests
+            ];
+          };
         in
         {
           formatter = treefmtEval.config.build.wrapper;
 
+          checks = {
+            formatting = treefmtEval.config.build.check inputs.self;
+            package = self'.packages.default;
+          };
+
           packages.default = pkgs.rustPlatform.buildRustPackage {
             pname = "llm-quota";
             version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
-            src = ./.;
+            src = crateSrc;
             cargoLock.lockFile = ./Cargo.lock;
             meta.mainProgram = "llm-quota";
           };
