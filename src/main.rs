@@ -391,13 +391,48 @@ async fn dispatch(cli: Cli) -> Result<(&'static str, Response)> {
     }
 }
 
+#[cfg(unix)]
+async fn wait_for_shutdown_signal() -> i32 {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let mut sigterm = signal(SignalKind::terminate()).ok();
+    let mut sigint = signal(SignalKind::interrupt()).ok();
+
+    tokio::select! {
+        () = async {
+            match &mut sigterm {
+                Some(stream) => {
+                    stream.recv().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        } => 128 + libc::SIGTERM,
+        () = async {
+            match &mut sigint {
+                Some(stream) => {
+                    stream.recv().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        } => 128 + libc::SIGINT,
+    }
+}
+
+#[cfg(not(unix))]
+async fn wait_for_shutdown_signal() -> i32 {
+    match tokio::signal::ctrl_c().await {
+        Ok(()) => 130,
+        Err(_) => std::future::pending::<i32>().await,
+    }
+}
+
 #[tokio::main]
-async fn main() {
+async fn run() -> i32 {
     let argv = match grammar::prepare(&Cli::command(), std::env::args_os().collect()) {
         Ok(argv) => argv,
         Err(error) => {
             eprintln!("error: {error}");
-            std::process::exit(error.exit_code());
+            return error.exit_code();
         }
     };
 
@@ -409,12 +444,21 @@ async fn main() {
                 _ => 252,
             };
             let _ = error.print();
-            std::process::exit(exit_code);
+            return exit_code;
         }
     };
 
     let format = cli.output;
-    let outcome = match dispatch(cli).await {
+    let dispatched = tokio::select! {
+        biased;
+        signal_code = wait_for_shutdown_signal() => {
+            process::kill_active_process_groups();
+            return signal_code;
+        }
+        result = dispatch(cli) => result,
+    };
+
+    let outcome = match dispatched {
         Ok((title, response)) => {
             let exit_code = response.exit_code;
             output::render(title, response, format).map(|rendered| (rendered, exit_code))
@@ -430,16 +474,21 @@ async fn main() {
                 .and_then(|()| stdout.flush())
             {
                 eprintln!("error: failed writing output: {error}");
-                std::process::exit(255);
+                return 255;
             }
-            if exit_code != 0 {
-                std::process::exit(exit_code);
-            }
+            exit_code
         }
         Err(error) => {
             eprintln!("error: {error}");
-            std::process::exit(error.exit_code());
+            error.exit_code()
         }
+    }
+}
+
+fn main() {
+    let exit_code = run();
+    if exit_code != 0 {
+        std::process::exit(exit_code);
     }
 }
 

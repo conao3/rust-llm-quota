@@ -1,5 +1,9 @@
+#[cfg(unix)]
+use std::collections::HashSet;
 use std::io;
 use std::process::Stdio;
+#[cfg(unix)]
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -11,31 +15,127 @@ use crate::error::{Result, other, target};
 const MAX_STDOUT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
 
+#[cfg(unix)]
+static ACTIVE_PGIDS: LazyLock<Mutex<HashSet<i32>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+#[cfg(unix)]
+fn register_pgid(pgid: i32) {
+    ACTIVE_PGIDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(pgid);
+}
+
+#[cfg(unix)]
+fn kill_registered_pgid(pgid: i32) {
+    let removed = ACTIVE_PGIDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&pgid);
+    if removed && pgid > 1 {
+        // SAFETY: pgid > 1 is a dedicated process group from process_group(0).
+        unsafe {
+            let _ = libc::killpg(pgid, libc::SIGKILL);
+        }
+    }
+}
+
+pub fn kill_active_process_groups() {
+    #[cfg(unix)]
+    {
+        let pgids: Vec<i32> = ACTIVE_PGIDS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .collect();
+        for pgid in pgids {
+            if pgid > 1 {
+                // SAFETY: each registered pgid > 1 is an isolated child group.
+                unsafe {
+                    let _ = libc::killpg(pgid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+}
+
 fn apply_parent_death_signal(command: &mut Command) {
+    #[cfg(unix)]
+    {
+        command.process_group(0);
+    }
     #[cfg(target_os = "linux")]
     {
-        // SAFETY: prctl(PR_SET_PDEATHSIG) and getppid/_exit are async-signal-safe.
+        // Capture parent PID before fork so parent death in the fork-to-prctl
+        // window is detected under both PID 1 and PR_SET_CHILD_SUBREAPER.
+        // Linux PR_SET_PDEATHSIG tracks the forking OS thread; Tokio worker
+        // threads stay alive for the runtime lifetime, and process-group SIGKILL
+        // handles normal, timeout, and signal shutdown on all Unix targets.
+        let parent_pid = unsafe { libc::getpid() };
+        // SAFETY: prctl(PR_SET_PDEATHSIG), getppid, and _exit are async-signal-safe.
         unsafe {
-            command.pre_exec(|| {
+            command.pre_exec(move || {
                 if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
                     return Err(io::Error::last_os_error());
                 }
-                if libc::getppid() == 1 {
+                if libc::getppid() != parent_pid {
                     libc::_exit(1);
                 }
                 Ok(())
             });
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(unix))]
     {
         let _ = command;
     }
 }
 
-async fn terminate_child(child: &mut Child) {
-    // Tokio's kill also waits for the child to be reaped.
-    let _ = child.kill().await;
+struct ChildGuard {
+    child: Child,
+    #[cfg(unix)]
+    pgid: Option<i32>,
+}
+
+impl ChildGuard {
+    fn spawn(mut command: Command, label: &str) -> Result<Self> {
+        let child = command
+            .spawn()
+            .map_err(|error| other(format!("failed to spawn {label}: {error}")))?;
+        #[cfg(unix)]
+        let pgid = child
+            .id()
+            .and_then(|pid| i32::try_from(pid).ok())
+            .filter(|&id| id > 1);
+        #[cfg(unix)]
+        if let Some(pgid) = pgid {
+            register_pgid(pgid);
+        }
+        Ok(Self {
+            child,
+            #[cfg(unix)]
+            pgid,
+        })
+    }
+
+    fn kill_process_group(&mut self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid.take() {
+            kill_registered_pgid(pgid);
+        }
+    }
+
+    async fn terminate(&mut self) {
+        self.kill_process_group();
+        let _ = self.child.kill().await;
+        let _ = self.child.wait().await;
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.kill_process_group();
+    }
 }
 
 fn timed_out(label: &str, duration: Duration) -> crate::error::Error {
@@ -63,14 +163,14 @@ pub async fn run_command_stdout(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    let mut child = command
-        .spawn()
-        .map_err(|error| other(format!("failed to spawn {label}: {error}")))?;
-    let stdout = child
+    let mut guard = ChildGuard::spawn(command, label)?;
+    let stdout = guard
+        .child
         .stdout
         .take()
         .ok_or_else(|| other(format!("missing stdout pipe for {label}")))?;
-    let stderr = child
+    let stderr = guard
+        .child
         .stderr
         .take()
         .ok_or_else(|| other(format!("missing stderr pipe for {label}")))?;
@@ -78,7 +178,8 @@ pub async fn run_command_stdout(
     let outcome = timeout(timeout_duration, async {
         tokio::try_join!(
             async {
-                child
+                guard
+                    .child
                     .wait()
                     .await
                     .map_err(|error| other(format!("failed waiting for {label}: {error}")))
@@ -103,13 +204,16 @@ pub async fn run_command_stdout(
     .await;
 
     let (status, stdout, ()) = match outcome {
-        Ok(Ok(result)) => result,
+        Ok(Ok(result)) => {
+            guard.kill_process_group();
+            result
+        }
         Ok(Err(error)) => {
-            terminate_child(&mut child).await;
+            guard.terminate().await;
             return Err(error);
         }
         Err(_) => {
-            terminate_child(&mut child).await;
+            guard.terminate().await;
             return Err(timed_out(label, timeout_duration));
         }
     };
@@ -175,18 +279,19 @@ where
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    let mut child = command
-        .spawn()
-        .map_err(|error| other(format!("failed to spawn {label}: {error}")))?;
-    let mut stdin = child
+    let mut guard = ChildGuard::spawn(command, label)?;
+    let mut stdin = guard
+        .child
         .stdin
         .take()
         .ok_or_else(|| other(format!("missing stdin pipe for {label}")))?;
-    let stdout = child
+    let stdout = guard
+        .child
         .stdout
         .take()
         .ok_or_else(|| other(format!("missing stdout pipe for {label}")))?;
-    let stderr = child
+    let stderr = guard
+        .child
         .stderr
         .take()
         .ok_or_else(|| other(format!("missing stderr pipe for {label}")))?;
@@ -237,6 +342,6 @@ where
     .await;
 
     drop(stdin);
-    terminate_child(&mut child).await;
+    guard.terminate().await;
     outcome.unwrap_or_else(|_| Err(timed_out(label, timeout_duration)))
 }

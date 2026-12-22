@@ -259,6 +259,41 @@ printf '%s%sx' "$chunk" "$chunk""#;
     );
 }
 
+fn assert_pid_gone(pid: i32) {
+    assert!(pid > 1, "unexpected pid {pid}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        // SAFETY: signal 0 checks process existence without sending a signal.
+        let rc = unsafe { libc::kill(pid, 0) };
+        if rc != 0 {
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ESRCH)
+            );
+            return;
+        }
+        if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat"))
+            && let Some((_, rest)) = stat.rsplit_once(") ")
+            && rest.starts_with('Z')
+        {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "grandchild process {pid} is still alive"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+fn read_recorded_pid(path: &std::path::Path) -> i32 {
+    fs::read_to_string(path)
+        .expect("read recorded pid")
+        .trim()
+        .parse::<i32>()
+        .expect("parse recorded pid")
+}
+
 #[test]
 fn claude_accepts_a_relative_wrapper_with_a_separate_working_directory() {
     let sandbox = Sandbox::new();
@@ -272,4 +307,66 @@ printf '%s\n' '{"type":"control_response","response":{"subtype":"success","reque
         0,
     );
     assert_eq!(value["Windows"][0]["UsedPercent"], 20.0);
+}
+
+#[test]
+fn reaps_grandchild_processes_on_completion_timeout_and_sigterm() {
+    let sandbox = Sandbox::new();
+    let sleep = find_sleep();
+    let sleep = sleep
+        .to_str()
+        .expect("UTF-8 sleep path")
+        .replace('\'', "'\\''");
+
+    sandbox.stub(
+        "agy",
+        &format!(
+            "'{sleep}' 30 </dev/null >/dev/null 2>&1 &\nprintf '%s\\n' \"$!\" > ok.pid\nprintf '%s\\n' '{USAGE_JSON}'"
+        ),
+    );
+    let _ = json(&sandbox.run(&["usage", "get-antigravity-usage"]), 0);
+    assert_pid_gone(read_recorded_pid(&sandbox.root.path().join("ok.pid")));
+
+    sandbox.stub(
+        "agy",
+        &format!("'{sleep}' 30 &\nprintf '%s\\n' \"$!\" > timeout.pid\nwait"),
+    );
+    error(
+        &sandbox.run(&["usage", "get-antigravity-usage", "--timeout-secs", "1"]),
+        254,
+        "timed out after 1s",
+    );
+    assert_pid_gone(read_recorded_pid(&sandbox.root.path().join("timeout.pid")));
+
+    sandbox.stub(
+        "codex",
+        &format!("'{sleep}' 30 &\nprintf '%s\\n' \"$!\" > sigterm.pid\nwait"),
+    );
+    let cwd = sandbox.root.path();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_llm-quota"))
+        .current_dir(cwd)
+        .env_clear()
+        .env("HOME", cwd)
+        .env("TMPDIR", cwd.join("tmp"))
+        .env("PATH", cwd)
+        .args(["usage", "get-codex-usage", "--timeout-secs", "30"])
+        .spawn()
+        .expect("spawn llm-quota");
+    let pid_file = cwd.join("sigterm.pid");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !pid_file.is_file()
+        || fs::read_to_string(&pid_file)
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true)
+    {
+        assert!(std::time::Instant::now() < deadline, "stub did not start");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let grandchild_pid = read_recorded_pid(&pid_file);
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGTERM);
+    }
+    let status = child.wait().expect("wait llm-quota");
+    assert_eq!(status.code(), Some(128 + libc::SIGTERM));
+    assert_pid_gone(grandchild_pid);
 }
