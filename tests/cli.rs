@@ -543,3 +543,41 @@ fn cli_grammar_stdin_paramfile_flags_and_colon_paths_work_end_to_end() {
         "unexpected argument",
     );
 }
+
+#[test]
+fn broken_pipe_exits_quietly_and_batch_debug_logs_resolved_targets() {
+    use std::process::Stdio;
+
+    let sandbox = Sandbox::new();
+    sandbox.stub("agy.demo", &format!("printf '%s\\n' '{USAGE_JSON}'"));
+
+    let debug_result = sandbox.run(&["--debug", "usage", "list-usages"]);
+    let _ = json(&debug_result, 0);
+    let debug_stderr = String::from_utf8_lossy(&debug_result.stderr);
+    assert!(
+        debug_stderr.contains("[debug] resolved provider=antigravity binary=agy.demo path="),
+        "{debug_stderr}"
+    );
+    assert!(!debug_stderr.contains("FAKE_PRIVATE"), "{debug_stderr}");
+
+    let (reader, writer) = std::io::pipe().expect("create pipe");
+    drop(reader);
+    let cwd = sandbox.root.path();
+    let broken_pipe_result = Command::new(env!("CARGO_BIN_EXE_llm-quota"))
+        .current_dir(cwd)
+        .env_clear()
+        .env("HOME", cwd)
+        .env("TMPDIR", cwd.join("tmp"))
+        .env("PATH", cwd)
+        .args(["usage", "get-antigravity-usage"])
+        .stdout(Stdio::from(writer))
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run with closed stdout pipe");
+    assert_eq!(broken_pipe_result.status.code(), Some(0));
+    assert!(
+        broken_pipe_result.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&broken_pipe_result.stderr)
+    );
+}

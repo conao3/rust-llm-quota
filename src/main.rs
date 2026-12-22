@@ -75,7 +75,6 @@ enum ProviderCommand {
 }
 
 #[derive(Subcommand)]
-#[allow(clippy::enum_variant_names)]
 enum UsageCommand {
     /// Fetch Antigravity usage quota via `agy usage --json`
     #[command(
@@ -316,6 +315,14 @@ async fn run_list_usages(
     let mut join_set = JoinSet::new();
     let mut task_meta = HashMap::with_capacity(targets.len());
     for (index, target) in targets {
+        if debug {
+            eprintln!(
+                "[debug] resolved provider={} binary={} path={}",
+                target.provider,
+                target.name,
+                target.path.display()
+            );
+        }
         let sem = Arc::clone(&semaphore);
         let meta_target = target.clone();
         let abort_handle = join_set.spawn(async move {
@@ -375,11 +382,7 @@ async fn run_list_usages(
         results,
     };
     let value = to_value(payload).map_err(|error| other(error.to_string()))?;
-    Ok(Response {
-        value,
-        text: None,
-        exit_code,
-    })
+    Ok(Response { value, exit_code })
 }
 
 async fn dispatch(cli: Cli) -> Result<(&'static str, Response)> {
@@ -516,6 +519,9 @@ async fn run() -> i32 {
                 .write_all(rendered.as_bytes())
                 .and_then(|()| stdout.flush())
             {
+                if error.kind() == io::ErrorKind::BrokenPipe {
+                    return exit_code;
+                }
                 eprintln!("error: failed writing output: {error}");
                 return 255;
             }
