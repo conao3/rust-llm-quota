@@ -157,4 +157,32 @@ mod tests {
             Some("2026-12-02T00:00:00Z")
         );
     }
+
+    #[test]
+    fn covers_grok_non_weekly_label_and_missing_field_errors() {
+        for bad in [
+            json!({"id": 2, "error": {"code": -1}}),
+            json!({"id": 2}),
+            json!({"id": 2, "result": {}}),
+            json!({"id": 2, "result": {"config": {}}}),
+            json!({"id": 2, "result": {"config": {"creditUsagePercent": 10.0}}}),
+            json!({"id": 2, "result": {"config": {"creditUsagePercent": 10.0, "currentPeriod": {}}}}),
+        ] {
+            assert_eq!(parse_billing_response(&bad).unwrap_err().exit_code(), 254);
+        }
+
+        let monthly = json!({
+            "id": 2,
+            "result": {
+                "config": {
+                    "creditUsagePercent": 12.0,
+                    "currentPeriod": { "type": "USAGE_PERIOD_TYPE_MONTHLY" }
+                }
+            }
+        });
+        let parsed = parse_billing_response(&monthly).expect("monthly grok period");
+        assert_eq!(parsed.windows[0].label, "Current period");
+        assert_eq!(parsed.windows[0].period_start, None);
+        assert_eq!(parsed.windows[0].resets_at, None);
+    }
 }

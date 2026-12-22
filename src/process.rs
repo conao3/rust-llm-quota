@@ -524,3 +524,55 @@ where
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn read_frame_is_invariant_across_chunk_boundaries_and_enforces_exact_limit() {
+        let stream = b"first line\nsecond\r\nunterminated-tail";
+        for capacity in [1usize, 2, 3, 7, 16, 64] {
+            let mut reader = BufReader::with_capacity(capacity, &stream[..]);
+            let mut frame = Vec::new();
+            let mut collected = Vec::new();
+            while read_frame(&mut reader, &mut frame, "test").await.unwrap() {
+                collected.push(frame.clone());
+            }
+            assert_eq!(
+                collected,
+                vec![
+                    b"first line\n".to_vec(),
+                    b"second\r\n".to_vec(),
+                    b"unterminated-tail".to_vec(),
+                ],
+                "capacity={capacity}"
+            );
+        }
+
+        let mut exact = vec![b'x'; MAX_FRAME_BYTES - 1];
+        exact.push(b'\n');
+        let mut reader = BufReader::with_capacity(17, exact.as_slice());
+        let mut frame = Vec::new();
+        assert!(read_frame(&mut reader, &mut frame, "exact").await.unwrap());
+        assert_eq!(frame.len(), MAX_FRAME_BYTES);
+        assert!(!read_frame(&mut reader, &mut frame, "exact").await.unwrap());
+
+        let exact_unterminated = vec![b'y'; MAX_FRAME_BYTES];
+        let mut reader = BufReader::with_capacity(31, exact_unterminated.as_slice());
+        assert!(
+            read_frame(&mut reader, &mut frame, "exact_eof")
+                .await
+                .unwrap()
+        );
+        assert_eq!(frame.len(), MAX_FRAME_BYTES);
+
+        let too_long = vec![b'z'; MAX_FRAME_BYTES + 1];
+        let mut reader = BufReader::with_capacity(13, too_long.as_slice());
+        let err = read_frame(&mut reader, &mut frame, "over")
+            .await
+            .expect_err("MAX_FRAME_BYTES + 1 must fail");
+        assert_eq!(err.exit_code(), 254);
+        assert!(err.message().contains("exceeded 1048576 bytes"));
+    }
+}

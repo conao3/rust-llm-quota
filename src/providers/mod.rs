@@ -230,4 +230,42 @@ mod tests {
             })
         );
     }
+
+    #[test]
+    fn usage_window_preserves_complement_sum_and_clamping() {
+        for step in -200..=1_200 {
+            let sample = (step as f64) * 0.1 + 0.005;
+            let from_used = UsageWindow::from_used("w", "W", sample, None, None);
+            assert!((0.0..=100.0).contains(&from_used.used_percent));
+            assert!((0.0..=100.0).contains(&from_used.remaining_percent));
+            assert_eq!(
+                from_used.used_percent + from_used.remaining_percent,
+                100.0,
+                "from_used sample={sample}"
+            );
+
+            let from_rem = UsageWindow::from_remaining("w", "W", sample, None, None);
+            assert!((0.0..=100.0).contains(&from_rem.used_percent));
+            assert!((0.0..=100.0).contains(&from_rem.remaining_percent));
+            assert_eq!(
+                from_rem.used_percent + from_rem.remaining_percent,
+                100.0,
+                "from_remaining sample={sample}"
+            );
+        }
+    }
+
+    #[test]
+    fn window_duration_label_covers_all_branches() {
+        assert_eq!(window_duration_label(-5), None);
+        assert_eq!(window_duration_label(0), None);
+        assert_eq!(window_duration_label(15).as_deref(), Some("15-minute"));
+        assert_eq!(window_duration_label(300).as_deref(), Some("5-hour"));
+        assert_eq!(window_duration_label(90).as_deref(), Some("2-hour"));
+        assert_eq!(window_duration_label(1_440).as_deref(), Some("Daily"));
+        assert_eq!(window_duration_label(10_080).as_deref(), Some("Weekly"));
+        assert_eq!(window_duration_label(43_200).as_deref(), Some("Monthly"));
+        assert_eq!(window_duration_label(2_159).as_deref(), Some("1-day"));
+        assert_eq!(window_duration_label(2_160).as_deref(), Some("2-day"));
+    }
 }

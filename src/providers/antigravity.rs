@@ -362,4 +362,48 @@ mod tests {
         let parsed = parse_usage_json(&sample).expect("parse should succeed");
         assert_eq!(parsed.windows[0].period_type, "unknown_weekly");
     }
+
+    #[test]
+    fn covers_antigravity_error_branches_and_custom_window_fallbacks() {
+        assert_eq!(parse_usage_json("{invalid").unwrap_err().exit_code(), 254);
+        assert_eq!(
+            parse_usage_json(r#"{"status":"SUCCESS"}"#)
+                .unwrap_err()
+                .exit_code(),
+            254
+        );
+        assert_eq!(
+            parse_usage_json(r#"{"status":"SUCCESS","command":{"data":{}}}"#)
+                .unwrap_err()
+                .exit_code(),
+            254
+        );
+        assert_eq!(
+            parse_usage_json(r#"{"status":"SUCCESS","command":{"data":{"groups":[]}}}"#)
+                .unwrap_err()
+                .exit_code(),
+            254
+        );
+
+        let custom = json!({
+            "status": "SUCCESS",
+            "command": {
+                "data": {
+                    "groups": [{
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {"id": "daily-cap", "remaining_fraction": 1.5},
+                            {"id": "daily-cap", "remaining_fraction": 0.25},
+                            {"id": "daily-cap", "remaining_fraction": 0.40}
+                        ]
+                    }]
+                }
+            }
+        })
+        .to_string();
+        let parsed = parse_usage_json(&custom).expect("custom bucket id fallback");
+        assert_eq!(parsed.windows.len(), 1);
+        assert_eq!(parsed.windows[0].period_type, "gemini_daily_cap");
+        assert_eq!(parsed.windows[0].remaining_percent, 40.0);
+    }
 }

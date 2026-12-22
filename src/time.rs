@@ -82,5 +82,54 @@ mod tests {
         assert_eq!(checked_unix_seconds_to_iso8601(253_402_300_800), None);
         assert_eq!(civil_from_days(i64::MAX), None);
         assert!(unix_seconds_to_iso8601(-62_167_219_201).starts_with("-0001-"));
+        assert_eq!(unix_seconds_to_iso8601(-1), "1969-12-31T23:59:59Z");
+        assert_eq!(unix_seconds_to_iso8601(86_399), "1970-01-01T23:59:59Z");
+        assert_eq!(unix_seconds_to_iso8601(86_400), "1970-01-02T00:00:00Z");
+        assert_eq!(unix_seconds_to_iso8601(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(
+            unix_seconds_to_iso8601(-62_167_219_200),
+            "0000-01-01T00:00:00Z"
+        );
+    }
+
+    fn is_leap_year(year: i64) -> bool {
+        (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+    }
+
+    fn days_in_month(year: i64, month: u32) -> u32 {
+        match month {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            4 | 6 | 9 | 11 => 30,
+            2 if is_leap_year(year) => 29,
+            2 => 28,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn verifies_all_days_from_1900_through_2400_monotonically() {
+        // 1900-01-01 is 25,567 days before 1970-01-01; covers 182,987 days through 2400-12-31.
+        let mut day_offset: i64 = -25_567;
+        let mut prev = String::new();
+        for expected_year in 1900..=2400 {
+            for expected_month in 1..=12 {
+                let max_day = days_in_month(expected_year, expected_month);
+                for expected_day in 1..=max_day {
+                    let (y, m, d) = civil_from_days(day_offset).expect("valid civil date");
+                    assert_eq!(
+                        (y, m, d),
+                        (expected_year, expected_month, expected_day),
+                        "mismatch at day_offset={day_offset}"
+                    );
+                    let formatted = unix_seconds_to_iso8601(day_offset * 86_400);
+                    if !prev.is_empty() {
+                        assert!(formatted > prev, "{formatted} <= {prev}");
+                    }
+                    prev = formatted;
+                    day_offset += 1;
+                }
+            }
+        }
+        assert_eq!(day_offset - (-25_567), 182_987);
     }
 }

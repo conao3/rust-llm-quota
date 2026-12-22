@@ -243,23 +243,27 @@ mod tests {
     #[test]
     fn text_puts_scalars_on_one_line_and_lists_under_their_key() {
         let value = json!({
-            "Channel": "email",
-            "Sealed": false,
-            "Attachments": [{"Path": "a.pdf", "Bytes": 3}],
-            "To": ["a@example.com", "b@example.com"],
+            "Provider": "codex",
+            "Strict": false,
+            "Windows": [{"PeriodType": "five_hour", "UsedPercent": 22}],
+            "Profiles": ["codex.work", "codex.personal"],
         });
         let mut out = String::new();
         text(&value, None, &mut out);
         assert_eq!(
             out,
-            "email\tFalse\nATTACHMENTS\ta.pdf\t3\nTO\ta@example.com\tb@example.com\n"
+            "codex\tFalse\nWINDOWS\tfive_hour\t22\nPROFILES\tcodex.work\tcodex.personal\n"
         );
     }
 
     #[test]
     fn table_aligns_wide_characters() {
         let mut out = String::new();
-        table("Review", &json!({"Body": "本文\nab"}), &mut out);
+        table(
+            "GetClaudeUsage",
+            &json!({"Label": "\u{9031}\u{6b21}\nWeekly"}),
+            &mut out,
+        );
         let widths: Vec<usize> = out.lines().map(UnicodeWidthStr::width).collect();
         assert!(widths.windows(2).all(|pair| pair[0] == pair[1]), "{out}");
     }

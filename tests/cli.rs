@@ -581,3 +581,136 @@ fn broken_pipe_exits_quietly_and_batch_debug_logs_resolved_targets() {
         String::from_utf8_lossy(&broken_pipe_result.stderr)
     );
 }
+
+#[test]
+fn list_binaries_and_text_table_outputs_work_end_to_end() {
+    let sandbox = Sandbox::new();
+    sandbox.stub("agy.agent001", &format!("printf '%s\\n' '{USAGE_JSON}'"));
+    sandbox.stub(
+        "codex",
+        r#"IFS= read -r init && IFS= read -r ready && IFS= read -r req || exit 9
+printf '%s\n' '{"id":2,"result":{"rateLimits":{"planType":"pro","primary":{"usedPercent":30,"windowDurationMins":300}}}}'"#,
+    );
+
+    let all = json(&sandbox.run(&["provider", "list-binaries"]), 0);
+    let bins = all["Binaries"].as_array().expect("binaries array");
+    assert_eq!(bins.len(), 2);
+    assert_eq!(bins[0]["Provider"], "antigravity");
+    assert_eq!(bins[0]["Name"], "agy.agent001");
+    assert_eq!(bins[1]["Provider"], "codex");
+
+    let filtered = json(
+        &sandbox.run(&["provider", "list-binaries", "--providers", "codex"]),
+        0,
+    );
+    assert_eq!(filtered["Binaries"].as_array().unwrap().len(), 1);
+
+    let bins_table = sandbox.run(&["--output", "table", "provider", "list-binaries"]);
+    assert_eq!(bins_table.status.code(), Some(0));
+    let bins_table_str = String::from_utf8_lossy(&bins_table.stdout);
+    assert!(bins_table_str.contains("ListBinaries"), "{bins_table_str}");
+    assert!(bins_table_str.contains("agy.agent001"), "{bins_table_str}");
+
+    let batch_text = sandbox.run(&["--output", "text", "usage", "list-usages"]);
+    assert_eq!(batch_text.status.code(), Some(0));
+    let batch_text_str = String::from_utf8_lossy(&batch_text.stdout);
+    assert!(batch_text_str.contains("RESULTS\tantigravity\tagy.agent001"));
+    assert!(batch_text_str.contains("WINDOWS\tprimary_300m\t5-hour\t30.0\t70.0"));
+
+    let single_table = sandbox.run(&[
+        "--output",
+        "table",
+        "usage",
+        "get-codex-usage",
+        "--no-include-raw",
+    ]);
+    assert_eq!(single_table.status.code(), Some(0));
+    let single_table_str = String::from_utf8_lossy(&single_table.stdout);
+    assert!(
+        single_table_str.contains("GetCodexUsage"),
+        "{single_table_str}"
+    );
+    assert!(single_table_str.contains("5-hour"), "{single_table_str}");
+}
+
+#[test]
+fn env_override_precedence_and_subprocess_env_scrubbing() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let sandbox = Sandbox::new();
+    sandbox.stub(
+        "agy",
+        &format!(
+            r#"[ "$AGY_CLI_DISABLE_AUTO_UPDATE" = "1" ] || exit 12
+[ -z "${{GOOGLE_API_KEY:-}}" ] && [ -z "${{Google_Api_Key:-}}" ] || exit 13
+printf '%s\n' '{USAGE_JSON}'"#
+        ),
+    );
+    sandbox.stub("agt.env", &format!("printf '%s\\n' '{USAGE_JSON}'"));
+    sandbox.stub("agt.flag", &format!("printf '%s\\n' '{USAGE_JSON}'"));
+    sandbox.stub(
+        "claude",
+        r#"[ -z "${ELECTRON_RUN_AS_NODE:-}" ] || exit 14
+IFS= read -r init && IFS= read -r usage || exit 9
+printf '%s\n' '{"type":"control_response","response":{"subtype":"success","request_id":"2","response":{"rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":10}}}}}'"#,
+    );
+
+    let cwd = sandbox.root.path();
+    let run_with_env = |key: &str, val: &OsStr, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_llm-quota"))
+            .current_dir(cwd)
+            .env_clear()
+            .env("HOME", cwd)
+            .env("TMPDIR", cwd.join("tmp"))
+            .env("PATH", cwd)
+            .env("Google_Api_Key", "FAKE_PRIVATE_KEY")
+            .env("ELECTRON_RUN_AS_NODE", "1")
+            .env(key, val)
+            .args(args)
+            .output()
+            .expect("run llm-quota")
+    };
+
+    let scrubbed_agy = run_with_env(
+        "UNUSED_VAR",
+        OsStr::new("1"),
+        &["usage", "get-antigravity-usage"],
+    );
+    assert_eq!(json(&scrubbed_agy, 0)["Binary"], "agy");
+
+    let scrubbed_claude = run_with_env(
+        "UNUSED_VAR",
+        OsStr::new("1"),
+        &["usage", "get-claude-usage"],
+    );
+    assert_eq!(json(&scrubbed_claude, 0)["Binary"], "claude");
+
+    let env_pick = run_with_env(
+        "LLM_QUOTA_AGY_BIN",
+        OsStr::new("agt.env"),
+        &["usage", "get-antigravity-usage"],
+    );
+    assert_eq!(json(&env_pick, 0)["Binary"], "agt.env");
+
+    let flag_wins = run_with_env(
+        "LLM_QUOTA_AGY_BIN",
+        OsStr::new("agt.env"),
+        &["usage", "get-antigravity-usage", "--binary", "agt.flag"],
+    );
+    assert_eq!(json(&flag_wins, 0)["Binary"], "agt.flag");
+
+    let missing_env = run_with_env(
+        "LLM_QUOTA_AGY_BIN",
+        OsStr::new("agt.nonexistent"),
+        &["usage", "get-antigravity-usage"],
+    );
+    error(&missing_env, 255, "binary not found in PATH");
+
+    let bad_utf8_env = run_with_env(
+        "LLM_QUOTA_AGY_BIN",
+        OsStr::from_bytes(b"agt.\xff"),
+        &["usage", "get-antigravity-usage"],
+    );
+    error(&bad_utf8_env, 255, "LLM_QUOTA_AGY_BIN is not valid UTF-8");
+}

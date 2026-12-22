@@ -360,6 +360,25 @@ mod tests {
 
         let spec = parse_binary_spec("antigravity:agt.agent001").expect("spec");
         assert_eq!(spec, (Provider::Antigravity, "agt.agent001"));
+
+        let env_chosen =
+            resolve_single_in_paths(Provider::Antigravity, None, Some("  agt.agent001 "), &dirs)
+                .expect("env override");
+        assert_eq!(env_chosen.name, "agt.agent001");
+
+        let explicit_wins = resolve_single_in_paths(
+            Provider::Antigravity,
+            Some("agy.agent001"),
+            Some("agt.agent001"),
+            &dirs,
+        )
+        .expect("explicit beats env");
+        assert_eq!(explicit_wins.name, "agy.agent001");
+
+        let blank_env_fallback =
+            resolve_single_in_paths(Provider::Antigravity, None, Some("   "), &dirs)
+                .expect("blank env falls back to PATH");
+        assert_eq!(blank_env_fallback.name, "agy.agent001");
     }
 
     #[cfg(unix)]

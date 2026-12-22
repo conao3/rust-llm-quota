@@ -315,5 +315,38 @@ mod tests {
         let missing_err =
             run_prepare(&["llm-quota", missing_uri], b"").expect_err("missing file should fail");
         assert_eq!(missing_err.exit_code(), 252);
+
+        let exact_max = vec![b'a'; MAX_PARAMFILE_BYTES];
+        let exact_ok = run_prepare(&["llm-quota", stdin_uri], &exact_max)
+            .expect("exact MAX_PARAMFILE_BYTES should succeed");
+        assert_eq!(exact_ok[1].len(), MAX_PARAMFILE_BYTES);
+
+        let bad_utf8_err = run_prepare(&["llm-quota", stdin_uri], b"\xff\xfe")
+            .expect_err("non-UTF-8 paramfile should fail");
+        assert_eq!(bad_utf8_err.exit_code(), 252);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let param_path = dir.path().join("val.txt");
+        std::fs::write(&param_path, "12\r\n").expect("write paramfile");
+        let eq_token = format!(
+            "--timeout-secs={}{}",
+            concat!("file:", "//"),
+            param_path.display()
+        );
+        let eq_expanded = run_prepare(
+            &["llm-quota", "usage", "get-codex-usage", &eq_token, "help"],
+            b"",
+        )
+        .expect("equals paramfile");
+        assert_eq!(
+            eq_expanded,
+            vec![
+                "llm-quota",
+                "usage",
+                "get-codex-usage",
+                "--timeout-secs=12",
+                "--help",
+            ]
+        );
     }
 }

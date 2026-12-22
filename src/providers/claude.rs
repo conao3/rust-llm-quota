@@ -340,4 +340,58 @@ mod tests {
         assert_eq!(parsed.windows[1].period_type, "seven_day_opus");
         assert_eq!(parsed.windows[1].used_percent, 45.0);
     }
+
+    #[test]
+    fn covers_claude_rejection_surface_filtering_and_five_hour_window() {
+        let rejected = json!({
+            "type": "control_response",
+            "response": { "subtype": "error", "request_id": "2" }
+        });
+        assert_eq!(
+            parse_control_response(&rejected).unwrap_err().exit_code(),
+            254
+        );
+
+        let no_windows = json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": "2",
+                "response": {
+                    "rate_limits_available": true,
+                    "rate_limits": {
+                        "limits": [{
+                            "kind": "weekly_scoped",
+                            "percent": 10,
+                            "scope": {
+                                "model": { "display_name": "Sonnet" },
+                                "surface": "web"
+                            }
+                        }]
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            parse_control_response(&no_windows).unwrap_err().exit_code(),
+            254
+        );
+
+        let five_hour = json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": "2",
+                "response": {
+                    "rate_limits_available": true,
+                    "rate_limits": {
+                        "five_hour": { "utilization": 12.5, "resets_at": "2026-12-01T05:00:00Z" }
+                    }
+                }
+            }
+        });
+        let parsed = parse_control_response(&five_hour).expect("five_hour window");
+        assert_eq!(parsed.windows[0].period_type, "five_hour");
+        assert_eq!(parsed.windows[0].used_percent, 12.5);
+    }
 }

@@ -267,4 +267,29 @@ mod tests {
         assert_eq!(parsed.windows[2].period_type, "Spark_primary_300m");
         assert_eq!(parsed.windows[2].resets_at, None);
     }
+
+    #[test]
+    fn covers_codex_error_envelopes_and_snake_case_fields() {
+        let rpc_err = json!({"id": 2, "error": {"code": -1, "message": "denied"}});
+        assert_eq!(parse_rpc_response(&rpc_err).unwrap_err().exit_code(), 254);
+
+        let empty = json!({"id": 2, "result": {"rateLimits": {}}});
+        assert_eq!(parse_rpc_response(&empty).unwrap_err().exit_code(), 254);
+
+        let snake = json!({
+            "id": 2,
+            "result": {
+                "rateLimits": {
+                    "primary": {
+                        "used_percent": 33.5,
+                        "window_minutes": 1440,
+                        "resets_at": 1735689600
+                    }
+                }
+            }
+        });
+        let parsed = parse_rpc_response(&snake).expect("snake_case codex fields");
+        assert_eq!(parsed.windows[0].label, "Daily");
+        assert_eq!(parsed.windows[0].used_percent, 33.5);
+    }
 }
