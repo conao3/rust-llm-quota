@@ -1,5 +1,5 @@
 use clap::ValueEnum;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use unicode_width::UnicodeWidthStr;
 
 use crate::error::{Result, other};
@@ -36,7 +36,7 @@ pub fn render(title: &str, response: Response, format: OutputFormat) -> Result<S
         }
         OutputFormat::Text => {
             let mut out = String::new();
-            text(&value, None, &mut out);
+            text(&with_fixed_columns(value), None, &mut out);
             out
         }
         OutputFormat::Table => {
@@ -45,6 +45,71 @@ pub fn render(title: &str, response: Response, format: OutputFormat) -> Result<S
             out
         }
     })
+}
+
+const REPORT_COLUMNS: [&str; 5] = ["Provider", "Binary", "BinaryPath", "ObservedAt", "Plan"];
+const RESULT_COLUMNS: [&str; 6] = [
+    "Provider",
+    "Binary",
+    "BinaryPath",
+    "Status",
+    "Plan",
+    "Error",
+];
+const WINDOW_COLUMNS: [&str; 6] = [
+    "PeriodType",
+    "Label",
+    "UsedPercent",
+    "RemainingPercent",
+    "PeriodStart",
+    "ResetsAt",
+];
+
+/// Puts `columns` first, in order, with `null` for each absent one.
+fn fill_columns(value: Value, columns: &[&str]) -> Value {
+    let Value::Object(mut map) = value else {
+        return value;
+    };
+    let mut out = Map::with_capacity(map.len().max(columns.len()));
+    for &column in columns {
+        out.insert(
+            column.to_string(),
+            map.get_mut(column).map(Value::take).unwrap_or_default(),
+        );
+    }
+    for (key, value) in map {
+        out.entry(key).or_insert(value);
+    }
+    Value::Object(out)
+}
+
+fn fill_rows(report: &mut Value, key: &str, fill: impl Fn(Value) -> Value) -> bool {
+    let Some(Value::Array(rows)) = report.get_mut(key) else {
+        return false;
+    };
+    for row in rows {
+        *row = fill(row.take());
+    }
+    true
+}
+
+fn fill_windows(report: &mut Value) -> bool {
+    fill_rows(report, "Windows", |window| {
+        fill_columns(window, &WINDOW_COLUMNS)
+    })
+}
+
+/// Gives every row of a usage report the same columns, so that text output can be read by
+/// field position. `Raw` payloads stay as they are.
+fn with_fixed_columns(mut value: Value) -> Value {
+    if fill_windows(&mut value) {
+        return fill_columns(value, &REPORT_COLUMNS);
+    }
+    fill_rows(&mut value, "Results", |mut result| {
+        fill_windows(&mut result);
+        fill_columns(result, &RESULT_COLUMNS)
+    });
+    value
 }
 
 fn scalar(value: &Value) -> String {
@@ -253,6 +318,49 @@ mod tests {
         assert_eq!(
             out,
             "codex\tFalse\nWINDOWS\tfive_hour\t22\nPROFILES\tcodex.work\tcodex.personal\n"
+        );
+    }
+
+    #[test]
+    fn text_reports_have_fixed_columns_while_json_omits_absent_fields() {
+        let batch = json!({
+            "ObservedAt": "2026-12-01T00:00:00Z",
+            "Results": [
+                {
+                    "Provider": "codex", "Binary": "codex", "BinaryPath": "/bin/codex",
+                    "Status": "ok", "Plan": "pro",
+                    "Windows": [
+                        {"PeriodType": "a", "Label": "A", "UsedPercent": 1.0, "RemainingPercent": 99.0},
+                        {"PeriodType": "b", "Label": "B", "UsedPercent": 2.0, "RemainingPercent": 98.0,
+                         "PeriodStart": "S", "ResetsAt": "R"},
+                    ],
+                    "Raw": {"Windows": [{"x": 1}]},
+                },
+                {"Provider": "grok", "Binary": "grok", "Status": "error", "Error": "gone"},
+            ],
+        });
+        let show = |value: &Value, format| {
+            render("T", Response::success(value.clone()), format).expect("render")
+        };
+        assert_eq!(
+            show(&batch, OutputFormat::Text),
+            "2026-12-01T00:00:00Z\n\
+             RESULTS\tcodex\tcodex\t/bin/codex\tok\tpro\tNone\n\
+             WINDOWS\ta\tA\t1.0\t99.0\tNone\tNone\n\
+             WINDOWS\tb\tB\t2.0\t98.0\tS\tR\n\
+             WINDOWS\t1\n\
+             RESULTS\tgrok\tgrok\tNone\terror\tNone\tgone\n"
+        );
+        let round_trip: Value = serde_json::from_str(&show(&batch, OutputFormat::Json)).unwrap();
+        assert_eq!(round_trip, batch);
+
+        let single = json!({
+            "Provider": "agy", "Binary": "agy", "BinaryPath": "/bin/agy",
+            "ObservedAt": "2026-12-01T00:00:00Z", "Windows": [],
+        });
+        assert_eq!(
+            show(&single, OutputFormat::Text),
+            "agy\tagy\t/bin/agy\t2026-12-01T00:00:00Z\tNone\n"
         );
     }
 

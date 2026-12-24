@@ -9,7 +9,7 @@ use std::process::{Command, Output};
 use serde_json::Value;
 use tempfile::TempDir;
 
-const USAGE_JSON: &str = r#"{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"weekly","remaining_fraction":0.75}]}],"fixture":"FAKE_PRIVATE"}}}"#;
+const USAGE_JSON: &str = r#"{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"weekly","remaining_fraction":0.75}]}],"fixture_key":{"kebab-key":"FAKE_PRIVATE"}}}}"#;
 
 struct Sandbox {
     root: TempDir,
@@ -60,7 +60,7 @@ fn error(result: &Output, code: i32, message: &str) {
 }
 
 #[test]
-fn single_query_keeps_raw_by_default_and_can_omit_it() {
+fn single_query_omits_raw_by_default_and_can_include_it_verbatim() {
     let sandbox = Sandbox::new();
     sandbox.stub(
         "agy.demo",
@@ -70,21 +70,22 @@ printf '%s\n' '{USAGE_JSON}'
 printf '%s\n' 'FAKE_PRIVATE' >&2"#
         ),
     );
-    let args = ["--debug", "usage", "get-antigravity-usage"];
+    let args = ["--debug", "usage", "get-antigravity-usage", "--include-raw"];
     let result = sandbox.run(&args);
     let value = json(&result, 0);
     assert_eq!(value["Binary"], "agy.demo");
     assert_eq!(value["Windows"][0]["RemainingPercent"], 75.0);
-    assert_eq!(value["Raw"]["Fixture"], "FAKE_PRIVATE");
+    let provider_payload: Value = serde_json::from_str(USAGE_JSON).expect("fixture JSON");
+    assert_eq!(value["Raw"], provider_payload["command"]["data"]);
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(stderr.contains("stdout_bytes="));
     assert!(!stderr.contains("FAKE_PRIVATE"));
 
-    let mut args = args.to_vec();
-    args.push("--no-include-raw");
-    let value = json(&sandbox.run(&args), 0);
-    assert!(value.get("Raw").is_none());
-    assert_eq!(value["Windows"][0]["RemainingPercent"], 75.0);
+    for args in [&args[..3], &[&args[..], &["--no-include-raw"]].concat()] {
+        let value = json(&sandbox.run(args), 0);
+        assert!(value.get("Raw").is_none());
+        assert_eq!(value["Windows"][0]["RemainingPercent"], 75.0);
+    }
 }
 
 #[test]
@@ -142,11 +143,23 @@ fn empty_batch_and_malformed_explicit_specs_have_distinct_statuses() {
         255,
     );
     assert_eq!(value["Results"][0]["Status"], "error");
-    sandbox.stub("agy", "printf invoked > marker");
+    sandbox.stub("agy", "printf invoked > \"$HOME/marker\"");
     error(
         &sandbox.run(&["usage", "list-usages", "--binaries", "agy", "grok:"]),
         252,
         "must include a binary",
+    );
+    error(
+        &sandbox.run(&[
+            "usage",
+            "list-usages",
+            "--providers",
+            "antigravity",
+            "--binaries",
+            "agy",
+        ]),
+        252,
+        "cannot be used with",
     );
     assert!(!sandbox.root.path().join("marker").exists());
     error(
@@ -335,7 +348,7 @@ fn reaps_grandchild_processes_on_completion_timeout_and_sigterm() {
     sandbox.stub(
         "agy",
         &format!(
-            "'{sleep}' 30 </dev/null >/dev/null 2>&1 &\nprintf '%s\\n' \"$!\" > ok.pid\nprintf '%s\\n' '{USAGE_JSON}'"
+            "'{sleep}' 30 </dev/null >/dev/null 2>&1 &\nprintf '%s\\n' \"$!\" > \"$HOME/ok.pid\"\nprintf '%s\\n' '{USAGE_JSON}'"
         ),
     );
     let _ = json(&sandbox.run(&["usage", "get-antigravity-usage"]), 0);
@@ -343,7 +356,7 @@ fn reaps_grandchild_processes_on_completion_timeout_and_sigterm() {
 
     sandbox.stub(
         "agy",
-        &format!("'{sleep}' 30 &\nprintf '%s\\n' \"$!\" > timeout.pid\nwait"),
+        &format!("'{sleep}' 30 &\nprintf '%s\\n' \"$!\" > \"$HOME/timeout.pid\"\nwait"),
     );
     error(
         &sandbox.run(&["usage", "get-antigravity-usage", "--timeout-secs", "1"]),
@@ -354,7 +367,7 @@ fn reaps_grandchild_processes_on_completion_timeout_and_sigterm() {
 
     sandbox.stub(
         "codex",
-        &format!("'{sleep}' 30 &\nprintf '%s\\n' \"$!\" > sigterm.pid\nwait"),
+        &format!("'{sleep}' 30 &\nprintf '%s\\n' \"$!\" > \"$HOME/sigterm.pid\"\nwait"),
     );
     let cwd = sandbox.root.path();
     let mut child = Command::new(env!("CARGO_BIN_EXE_llm-quota"))
@@ -615,7 +628,7 @@ printf '%s\n' '{"id":2,"result":{"rateLimits":{"planType":"pro","primary":{"used
     assert_eq!(batch_text.status.code(), Some(0));
     let batch_text_str = String::from_utf8_lossy(&batch_text.stdout);
     assert!(batch_text_str.contains("RESULTS\tantigravity\tagy.agent001"));
-    assert!(batch_text_str.contains("WINDOWS\tprimary_300m\t5-hour\t30.0\t70.0"));
+    assert!(batch_text_str.contains("WINDOWS\tprimary_300m\t5-hour\t30.0\t70.0\tNone\tNone\n"));
 
     let single_table = sandbox.run(&[
         "--output",
@@ -631,6 +644,78 @@ printf '%s\n' '{"id":2,"result":{"rateLimits":{"planType":"pro","primary":{"used
         "{single_table_str}"
     );
     assert!(single_table_str.contains("5-hour"), "{single_table_str}");
+}
+
+#[test]
+fn relative_path_entries_are_not_discovered_and_children_run_in_the_temp_dir() {
+    let sandbox = Sandbox::new();
+    let cwd = sandbox.root.path();
+    let record_cwd = r#"pwd > "$HOME/${0##*/}.cwd""#;
+    sandbox.stub(
+        "agy",
+        &format!("{record_cwd}\nprintf '%s\\n' '{USAGE_JSON}'"),
+    );
+    for name in ["claude", "codex", "grok"] {
+        sandbox.stub(name, record_cwd);
+    }
+    let run = |path: &str, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_llm-quota"))
+            .current_dir(cwd)
+            .env_clear()
+            .env("HOME", cwd)
+            .env("TMPDIR", cwd.join("tmp"))
+            .env("PATH", path)
+            .args(args)
+            .output()
+            .expect("run llm-quota")
+    };
+
+    for path in ["", ":/nonexistent", ".", "./"] {
+        let found = json(&run(path, &["provider", "list-binaries"]), 0);
+        assert_eq!(found["Binaries"], serde_json::json!([]), "PATH={path:?}");
+        error(
+            &run(path, &["usage", "get-antigravity-usage"]),
+            255,
+            "no antigravity CLI binary found",
+        );
+    }
+    let explicit = run(".", &["usage", "get-antigravity-usage", "--binary", "agy"]);
+    assert_eq!(json(&explicit, 0)["Binary"], "agy");
+
+    let batch = json(&sandbox.run(&["usage", "list-usages"]), 0);
+    assert_eq!(batch["Results"].as_array().expect("results").len(), 4);
+    let expected = fs::canonicalize(cwd.join("tmp")).expect("temp dir");
+    for name in ["agy", "claude", "codex", "grok"] {
+        let recorded = fs::read_to_string(cwd.join(format!("{name}.cwd"))).expect("recorded cwd");
+        let recorded = fs::canonicalize(recorded.trim_end()).expect("recorded dir");
+        assert_eq!(recorded, expected, "{name}");
+    }
+}
+
+#[test]
+fn streaming_children_can_shut_down_after_stdin_closes_but_not_linger() {
+    let sandbox = Sandbox::new();
+    let sleep = find_sleep();
+    let sleep = sleep.to_str().expect("UTF-8 sleep path");
+    let respond = r#"IFS= read -r init && IFS= read -r ready && IFS= read -r req || exit 9
+printf '%s\n' '{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":30,"windowDurationMins":300}}}}'"#;
+    sandbox.stub(
+        "codex",
+        &format!(
+            "{respond}\nwhile IFS= read -r line; do :; done\nprintf 'bye\\n'\nprintf 'bye\\n' >&2\n: > \"$HOME/clean-exit\""
+        ),
+    );
+    json(&sandbox.run(&["usage", "get-codex-usage"]), 0);
+    assert!(sandbox.root.path().join("clean-exit").exists());
+
+    sandbox.stub(
+        "codex",
+        &format!("{respond}\nprintf '%s\\n' \"$$\" > \"$HOME/linger.pid\"\nexec '{sleep}' 30"),
+    );
+    let started = std::time::Instant::now();
+    json(&sandbox.run(&["usage", "get-codex-usage"]), 0);
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    assert_pid_gone(read_recorded_pid(&sandbox.root.path().join("linger.pid")));
 }
 
 #[test]

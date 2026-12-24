@@ -1,3 +1,4 @@
+use std::ops::Range;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MIN_FOUR_DIGIT_YEAR_SECS: i64 = -62_167_219_200;
@@ -46,6 +47,78 @@ pub fn unix_seconds_to_iso8601(secs: i64) -> String {
     }
 }
 
+/// Converts an RFC 3339 timestamp with any offset and fraction to `YYYY-MM-DDTHH:MM:SSZ`.
+/// Fractional seconds are truncated, and anything that is not RFC 3339 yields `None`.
+pub fn normalize_rfc3339(input: &str) -> Option<String> {
+    let bytes = input.trim().as_bytes();
+    let number = |range: Range<usize>| -> Option<i64> {
+        bytes.get(range)?.iter().try_fold(0i64, |acc, byte| {
+            byte.is_ascii_digit()
+                .then(|| acc * 10 + i64::from(byte - b'0'))
+        })
+    };
+    let is = |index: usize, expected: &[u8]| bytes.get(index).is_some_and(|b| expected.contains(b));
+
+    let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
+    let (hour, minute, second) = (number(11..13)?, number(14..16)?, number(17..19)?);
+    if !(is(4, b"-") && is(7, b"-") && is(10, b"Tt ") && is(13, b":") && is(16, b":")) {
+        return None;
+    }
+    // RFC 3339 allows second 60 for leap seconds.
+    if hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+
+    let mut index = 19;
+    if is(index, b".") {
+        let digits = bytes[index + 1..]
+            .iter()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        if digits == 0 {
+            return None;
+        }
+        index += 1 + digits;
+    }
+    let (offset_secs, end) = if is(index, b"Zz") {
+        (0, index + 1)
+    } else if is(index, b"+-") && is(index + 3, b":") {
+        let hours = number(index + 1..index + 3)?;
+        let minutes = number(index + 4..index + 6)?;
+        if hours > 23 || minutes > 59 {
+            return None;
+        }
+        let sign = if is(index, b"-") { -1 } else { 1 };
+        (sign * (hours * 3_600 + minutes * 60), index + 6)
+    } else {
+        return None;
+    };
+    if end != bytes.len() {
+        return None;
+    }
+
+    let days = days_from_civil(year, month, day)?;
+    checked_unix_seconds_to_iso8601(
+        days * 86_400 + hour * 3_600 + minute * 60 + second - offset_secs,
+    )
+}
+
+/// Inverse of `civil_from_days` for years 0 through 9999; `None` for dates that do not exist.
+fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
+    if !(0..=9_999).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let (_, actual_month, actual_day) = civil_from_days(days)?;
+    (i64::from(actual_month) == month && i64::from(actual_day) == day).then_some(days)
+}
+
 fn civil_from_days(days_since_epoch: i64) -> Option<(i64, u32, u32)> {
     let z = days_since_epoch.checked_add(719_468)?;
     let era = z.div_euclid(146_097);
@@ -63,6 +136,72 @@ fn civil_from_days(days_since_epoch: i64) -> Option<(i64, u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::default() })]
+
+        #[test]
+        fn civil_date_conversion_round_trips(days in -719_528i64..=2_932_896) {
+            let (year, month, day) = civil_from_days(days).expect("in range");
+            prop_assert!((0..=9_999).contains(&year));
+            prop_assert!((1..=12).contains(&month));
+            prop_assert!((1..=days_in_month(year, month)).contains(&day));
+            prop_assert_eq!(days_from_civil(year, month.into(), day.into()), Some(days));
+        }
+
+        #[test]
+        fn normalized_timestamps_are_offset_invariant(
+            secs in -62_000_000_000i64..=253_000_000_000,
+            offset_minutes in -1_439i64..=1_439,
+            fraction in "(\\.[0-9]{1,9})?",
+        ) {
+            let local = unix_seconds_to_iso8601(secs + offset_minutes * 60);
+            let sign = if offset_minutes < 0 { '-' } else { '+' };
+            let (hours, minutes) = (offset_minutes.abs() / 60, offset_minutes.abs() % 60);
+            let input = format!(
+                "{}{fraction}{sign}{hours:02}:{minutes:02}",
+                local.trim_end_matches('Z')
+            );
+            prop_assert_eq!(normalize_rfc3339(&input), Some(unix_seconds_to_iso8601(secs)));
+        }
+
+        #[test]
+        fn normalization_never_panics_and_is_idempotent(input in "[-0-9TtZz:+. ]{0,30}|\\PC*") {
+            if let Some(normalized) = normalize_rfc3339(&input) {
+                prop_assert_eq!(normalize_rfc3339(&normalized), Some(normalized.clone()));
+            }
+        }
+    }
+
+    #[test]
+    fn normalizes_rfc3339_and_rejects_everything_else() {
+        for (input, expected) in [
+            ("2026-12-05T20:00:00.383065+00:00", "2026-12-05T20:00:00Z"),
+            (" 2026-12-05t20:00:00z ", "2026-12-05T20:00:00Z"),
+            ("2024-03-01 00:30:00+01:00", "2024-02-29T23:30:00Z"),
+            ("2016-12-31T23:59:60Z", "2017-01-01T00:00:00Z"),
+        ] {
+            assert_eq!(normalize_rfc3339(input).as_deref(), Some(expected));
+        }
+        for invalid in [
+            "",
+            "tomorrow",
+            "2026-12-05",
+            "2026-12-05T20:00:00",
+            "2026-12-05T20:00:00.Z",
+            "2026-12-05T20:00:00+0900",
+            "2026-12-05T20:00:00Zjunk",
+            "2026-12-05T24:00:00Z",
+            "2026-02-29T00:00:00Z",
+            "2026-13-01T00:00:00Z",
+            "0000-01-01T00:00:00+00:01",
+            "9999-12-31T23:59:59-00:01",
+            "\u{ff12}026-12-05T20:00:00Z",
+        ] {
+            assert_eq!(normalize_rfc3339(invalid), None, "{invalid:?}");
+        }
+    }
 
     #[test]
     fn converts_unix_epoch_and_known_timestamps() {

@@ -52,7 +52,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol
       "Plan": "SuperGrok",
       "Windows": [
         {
-          "PeriodType": "USAGE_PERIOD_TYPE_WEEKLY",
+          "PeriodType": "weekly",
           "Label": "Weekly",
           "UsedPercent": 12.5,
           "RemainingPercent": 87.5,
@@ -93,8 +93,11 @@ llm-quota provider list-binaries
 # Fetch quota across all discovered CLIs in parallel (up to 8 concurrent processes)
 llm-quota usage list-usages
 
-# Render a single provider as an aligned ASCII table without raw payloads
-llm-quota --output table usage get-codex-usage --no-include-raw
+# Render a single provider as an aligned ASCII table
+llm-quota --output table usage get-codex-usage
+
+# Add the unmodified provider payload under `Raw`
+llm-quota usage get-codex-usage --include-raw
 
 # Fetch a single provider (auto-selects `agy` or a single `agy.*` wrapper)
 llm-quota usage get-antigravity-usage
@@ -130,7 +133,7 @@ Commands follow the AWS CLI grammar: `llm-quota [global options] <command> <subc
   - `usage get-claude-usage [--binary <name-or-path>] [--timeout-secs <n>] [--include-raw | --no-include-raw]`
   - `usage get-codex-usage [--binary <name-or-path>] [--timeout-secs <n>] [--include-raw | --no-include-raw]`
   - `usage get-grok-usage [--binary <name-or-path>] [--timeout-secs <n>] [--include-raw | --no-include-raw]`
-  - `usage list-usages [--providers <provider> ...] [--binaries <spec> ...] [--timeout-secs <n>] [--include-raw | --no-include-raw] [--strict | --no-strict]`
+  - `usage list-usages [--providers <provider> ... | --binaries <spec> ...] [--timeout-secs <n>] [--include-raw | --no-include-raw] [--strict | --no-strict]`
 
 ### Binary resolution order
 
@@ -147,19 +150,22 @@ For `get-*-usage`:
 
 For `list-usages`:
 
+- `--providers` narrows discovery and `--binaries` replaces it, so passing both is rejected with exit code `252`.
 - Without `--binaries`, `list-usages` discovers all matching `<base>` and `<base>.<suffix>` executables in `PATH` and does not read `LLM_QUOTA_*_BIN` environment overrides.
 - With `--binaries`, names or paths whose filename matches `<base>` or `<base>.<suffix>` infer their provider automatically (including paths containing colons such as `/opt/dir:1/agy.agent001`).
 - Arbitrary binary names (such as `agt.agent001`) can be prefixed with `<provider>:<binary>`, where `agy:<binary>` is accepted as an alias for `antigravity:<binary>` (for example, `antigravity:agt.agent001` or `agy:agt.agent001`).
 
+Automatic discovery searches only absolute `PATH` entries. Empty and relative entries, which refer to the current directory, are used only for a binary named through `--binary`, `--binaries`, or `LLM_QUOTA_*_BIN`.
+
 ### Timeouts, limits, and diagnostics
 
-The per-binary timeout defaults to 20 seconds and covers subprocess I/O, including writing requests and waiting for output. Batch runs cap concurrency at 8 subprocesses at a time, isolate each child in its own Unix process group, and clean up the entire process group on completion, timeout, or `SIGINT` / `SIGTERM`. The Antigravity JSON output is limited to 4 MiB; streaming providers enforce 1 MiB per line, 16 MiB total stream output, and at most 4,096 skipped non-matching frames, failing immediately on `initialize` or JSON-RPC parse errors.
+The per-binary timeout defaults to 20 seconds and covers subprocess I/O, including writing requests and waiting for output. Batch runs cap concurrency at 8 subprocesses at a time, isolate each child in its own Unix process group, and clean up the entire process group on completion, timeout, or `SIGINT` / `SIGTERM`. After a streaming provider answers, its standard input is closed and it has up to 500 ms (within the timeout) to exit on its own before the cleanup. Every provider CLI runs in the temporary directory (`TMPDIR` when it is an existing absolute path, otherwise `/tmp`) instead of the current directory. The Antigravity JSON output is limited to 4 MiB; streaming providers enforce 1 MiB per line, 16 MiB total stream output, and at most 4,096 skipped non-matching frames, failing immediately on `initialize` or JSON-RPC parse errors.
 
-Diagnostics, including those enabled by `--debug`, report only resolved binary paths, exit statuses, byte counts, and skipped line counts on `stderr` and never echo provider `stdout`, `stderr` text, or protocol error bodies. Successful single-provider reports include the `Raw` payload by default (`--no-include-raw` omits it); batch reports omit `Raw` by default (`--include-raw` includes it).
+Diagnostics, including those enabled by `--debug`, report only resolved binary paths, exit statuses, byte counts, and skipped line counts on `stderr` and never echo provider `stdout`, `stderr` text, or protocol error bodies. Reports omit the `Raw` payload by default; `--include-raw` includes it.
 
 ## Output
 
-All JSON keys use PascalCase. Optional fields (`Plan`, `PeriodStart`, `ResetsAt`, `Raw`, `BinaryPath`, and `Error`) are included when present:
+All JSON keys use PascalCase, except inside `Raw`, which holds the provider payload with its original keys and values. Optional fields (`Plan`, `PeriodStart`, `ResetsAt`, `Raw`, `BinaryPath`, and `Error`) are included when present. With `--include-raw`:
 
 ```json
 {
@@ -170,17 +176,23 @@ All JSON keys use PascalCase. Optional fields (`Plan`, `PeriodStart`, `ResetsAt`
   "Windows": [
     {
       "PeriodType": "gemini_weekly",
-      "Label": "Gemini · Weekly",
+      "Label": "Gemini - Weekly",
       "UsedPercent": 8.0,
       "RemainingPercent": 92.0,
       "ResetsAt": "2026-12-06T15:25:30Z"
     }
   ],
   "Raw": {
-    "Groups": []
+    "groups": []
   }
 }
 ```
+
+Each entry of `Windows` follows the same rules for every provider:
+
+- `PeriodType` is a lowercase ASCII slug (`a-z`, `0-9`, and `_`) that is unique within the report; a numeric suffix such as `_2` separates windows whose names share a slug.
+- `Label` is the display name, with ` - ` between the model or limit name and the period.
+- `PeriodStart` and `ResetsAt` are RFC 3339 UTC timestamps with second precision (`YYYY-MM-DDTHH:MM:SSZ`). A provider value that is not a valid timestamp is omitted.
 
 `--output table` renders closed ASCII boxes with terminal control sequences sanitized:
 
@@ -205,11 +217,15 @@ All JSON keys use PascalCase. Optional fields (`Plan`, `PeriodStart`, `ResetsAt`
 +------------------+----------------------+
 ```
 
-`--output text` emits tab-separated lines with embedded tabs, newlines, and control characters sanitized:
+`--output text` emits tab-separated lines with embedded tabs, newlines, and control characters sanitized. Rows have fixed columns, and an absent optional field is printed as `None`:
+
+- Single report: `Provider`, `Binary`, `BinaryPath`, `ObservedAt`, `Plan`
+- `RESULTS`: `Provider`, `Binary`, `BinaryPath`, `Status`, `Plan`, `Error`
+- `WINDOWS`: `PeriodType`, `Label`, `UsedPercent`, `RemainingPercent`, `PeriodStart`, `ResetsAt`
 
 ```text
 grok	grok	/usr/local/bin/grok	2026-12-01T00:36:30Z	SuperGrok
-WINDOWS	USAGE_PERIOD_TYPE_WEEKLY	Weekly	12.5	87.5	2026-11-30T00:00:00Z	2026-12-07T00:00:00Z
+WINDOWS	weekly	Weekly	12.5	87.5	2026-11-30T00:00:00Z	2026-12-07T00:00:00Z
 ```
 
 ### Exit codes

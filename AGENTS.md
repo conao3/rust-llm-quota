@@ -5,7 +5,11 @@
 ## Architecture
 
 - CLI grammar follows the AWS CLI style (`clap` derive + `src/grammar.rs` + `src/output.rs`): `llm-quota [global options] <command> <subcommand> [--parameter value ...]`, with symmetric boolean flags (`--include-raw` / `--no-include-raw`, `--strict` / `--no-strict`) and trailing `help` support at every command level.
-- Output keys use PascalCase JSON (`--output json|text|table`, default `json`). `text` and `table` renderers sanitize terminal control sequences and keep table borders closed.
+- Output keys use PascalCase JSON (`--output json|text|table`, default `json`). `text` and `table` renderers sanitize terminal control sequences and keep table borders closed. `Raw` holds the provider payload verbatim, without key conversion, and is omitted unless `--include-raw` is given.
+- `text` output has fixed columns: `src/output.rs` fills absent optional fields of the report, `Results`, and `Windows` with `None`. JSON output omits those fields.
+- `UsageWindow` fields are normalized for every provider: `PeriodType` is a unique lowercase ASCII slug (`slug_or_unknown`, `unique_period_type`), `Label` joins its parts with ` - `, and `PeriodStart` / `ResetsAt` are RFC 3339 UTC seconds (`normalize_rfc3339`), or absent when the provider value is invalid.
+- `usage list-usages` rejects `--providers` together with `--binaries` (`252`).
+- Automatic discovery skips empty and relative `PATH` entries; explicitly named binaries still resolve through them.
 - Exit codes:
   - `0`: success
   - `252`: parameter or grammar error
@@ -18,12 +22,14 @@
   - `claude`: `<bin> --input-format stream-json --output-format stream-json --verbose --no-session-persistence --setting-sources ""` with `control_request` (`initialize`, `get_usage`)
   - `codex`: `<bin> app-server` with JSON-RPC (`initialize`, `initialized`, `account/rateLimits/read`)
   - `grok`: `<bin> agent stdio` with ACP (`initialize`, `_x.ai/billing`)
-- Subprocesses (`src/process.rs`) isolate children in dedicated Unix process groups (`process_group(0)`), set `PR_SET_PDEATHSIG` with parent-PID verification on Linux, enforce stdout/line/stream limits, and terminate the entire process group (`killpg`) on completion, timeout, or `SIGINT`/`SIGTERM`.
+- Subprocesses (`src/process.rs`) run children in the temporary directory instead of the current one, isolate them in dedicated Unix process groups (`process_group(0)`), set `PR_SET_PDEATHSIG` with parent-PID verification on Linux, enforce stdout/line/stream limits, give a streaming child up to 500 ms to exit after its response once stdin is closed, and terminate the entire process group (`killpg`) on completion, timeout, or `SIGINT`/`SIGTERM`.
 
 ## Toolchains and Verification
 
-- `rust-toolchain.toml` pins Rust `1.100.1` (`rustfmt`, `clippy`, `llvm-tools-preview`) for `rustup`-based CI and release workflows.
-- `flake.nix` defines the Nix devShell, `treefmt` formatter (`nixfmt` + `rustfmt`), `packages.default` (`fileset`-filtered source), and `checks` (`formatting`, `package`).
+- `rust-toolchain.toml` pins Rust `1.100.1` (`rustfmt`, `clippy`, `llvm-tools-preview`) for both `rustup`-based workflows and the Nix flake, which reads the file through `rust-overlay`. When the channel is newer than the locked `rust-overlay`, run `nix flake update rust-overlay`.
+- `flake.nix` defines the Nix devShell (`rust-toolchain.toml` toolchain), `treefmt` formatter (`nixfmt` + `rustfmt`), `packages.default` (`fileset`-filtered source), and `checks` (`formatting`, `package`). The `nix` job in `ci.yml` runs all three commands below.
+- Unit tests use `proptest` with `failure_persistence: None` for date conversion, percentage rounding, slugs, and stream framing.
+- `release.yml` builds every target natively: `x86_64-unknown-linux-musl` with `musl-tools`, and `aarch64-unknown-linux-gnu` on `ubuntu-24.04-arm`.
 - Nix flakes evaluate only git-tracked files: always `git add` newly created files under `src/` or `tests/` before running `nix build`, `nix flake check`, or `./scripts/verify-package.sh`.
 
 Run checks inside the Nix devShell:

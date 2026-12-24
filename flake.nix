@@ -8,11 +8,16 @@
       url = "github:numtide/treefmt-nix";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    rust-overlay = {
+      url = "github:oxalica/rust-overlay";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
     inputs@{
       flake-parts,
+      rust-overlay,
       treefmt-nix,
       ...
     }:
@@ -54,12 +59,21 @@
           };
           pkgs = import inputs.nixpkgs {
             inherit system;
-            overlays = [ overlay ];
+            overlays = [
+              overlay
+              rust-overlay.overlays.default
+            ];
+          };
+          rustToolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
+          rustPlatform = pkgs.makeRustPlatform {
+            cargo = rustToolchain;
+            rustc = rustToolchain;
           };
           treefmtEval = treefmt-nix.lib.evalModule pkgs {
             projectRootFile = "flake.nix";
             programs.nixfmt.enable = true;
             programs.rustfmt.enable = true;
+            programs.rustfmt.package = rustToolchain;
           };
           crateSrc = pkgs.lib.fileset.toSource {
             root = ./.;
@@ -79,7 +93,7 @@
             package = self'.packages.default;
           };
 
-          packages.default = pkgs.rustPlatform.buildRustPackage {
+          packages.default = rustPlatform.buildRustPackage {
             pname = "llm-quota";
             version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
             src = crateSrc;
@@ -94,12 +108,7 @@
           };
 
           devShells.default = pkgs.mkShell {
-            packages = with pkgs; [
-              rustc
-              cargo
-              clippy
-              rustfmt
-            ];
+            packages = [ rustToolchain ];
           };
         };
     };

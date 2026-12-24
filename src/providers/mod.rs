@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use clap::ValueEnum;
 use serde::Serialize;
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::error::Result;
 use crate::time::now_iso8601;
@@ -159,38 +159,45 @@ pub async fn fetch_quota(
         observed_at: now_iso8601(),
         plan: fetched.plan,
         windows: fetched.windows,
-        raw: include_raw.then(|| pascal_case_json(fetched.raw)),
+        raw: include_raw.then_some(fetched.raw),
     })
 }
 
-pub fn pascal_case_key(key: &str) -> String {
-    let mut out = String::with_capacity(key.len());
-    let mut capitalize_next = true;
-    for ch in key.chars() {
-        if ch == '_' || ch == '-' || ch == ' ' {
-            capitalize_next = true;
-        } else if capitalize_next {
-            out.extend(ch.to_uppercase());
-            capitalize_next = false;
-        } else {
-            out.push(ch);
+/// Lowercases ASCII alphanumerics and joins the runs between other characters with `_`.
+pub fn slugify(value: &str) -> String {
+    let mut out = String::new();
+    let mut prev_sep = false;
+    for ch in value.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_sep = false;
+        } else if !prev_sep && !out.is_empty() {
+            out.push('_');
+            prev_sep = true;
         }
     }
-    out
+    out.trim_end_matches('_').to_string()
 }
 
-pub fn pascal_case_json(value: Value) -> Value {
-    match value {
-        Value::Object(map) => {
-            let mut out = Map::with_capacity(map.len());
-            for (key, val) in map {
-                out.insert(pascal_case_key(&key), pascal_case_json(val));
-            }
-            Value::Object(out)
-        }
-        Value::Array(items) => Value::Array(items.into_iter().map(pascal_case_json).collect()),
-        other => other,
+pub fn slug_or_unknown(value: &str) -> String {
+    let slug = slugify(value);
+    if slug.is_empty() {
+        "unknown".to_string()
+    } else {
+        slug
     }
+}
+
+/// Appends `_2`, `_3`, ... when another window already uses `period_type`.
+pub fn unique_period_type(windows: &[UsageWindow], period_type: String) -> String {
+    let taken = |candidate: &str| windows.iter().any(|w| w.period_type == candidate);
+    if !taken(&period_type) {
+        return period_type;
+    }
+    (2..)
+        .map(|n| format!("{period_type}_{n}"))
+        .find(|candidate| !taken(candidate))
+        .expect("a finite window list leaves a free suffix")
 }
 
 pub fn window_duration_label(window_minutes: i64) -> Option<String> {
@@ -212,23 +219,41 @@ pub fn window_duration_label(window_minutes: i64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use proptest::prelude::*;
 
-    #[test]
-    fn converts_json_keys_to_pascal_case() {
-        let value = json!({
-            "rate_limit": {
-                "primary_window": { "usedPercent": 22 }
+    proptest! {
+        #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::default() })]
+
+        #[test]
+        fn round_percent_is_nearest_hundredth_and_idempotent(value in 0.0f64..=100.0) {
+            let rounded = round_percent(value);
+            prop_assert!((0.0..=100.0).contains(&rounded));
+            prop_assert!((rounded - value).abs() <= 0.005 + 1e-9);
+            prop_assert_eq!(round_percent(rounded), rounded);
+        }
+
+        #[test]
+        fn usage_windows_are_bounded_complements(value in -1e6f64..1e6) {
+            for window in [
+                UsageWindow::from_used("w", "W", value, None, None),
+                UsageWindow::from_remaining("w", "W", value, None, None),
+            ] {
+                prop_assert!((0.0..=100.0).contains(&window.used_percent));
+                prop_assert!((0.0..=100.0).contains(&window.remaining_percent));
+                prop_assert!((window.used_percent + window.remaining_percent - 100.0).abs() < 1e-9);
             }
-        });
-        assert_eq!(
-            pascal_case_json(value),
-            json!({
-                "RateLimit": {
-                    "PrimaryWindow": { "UsedPercent": 22 }
-                }
-            })
-        );
+        }
+
+        #[test]
+        fn slugs_are_lowercase_ascii_words(value in any::<String>()) {
+            let slug = slug_or_unknown(&value);
+            let is_word = |word: &str| {
+                !word.is_empty()
+                    && word.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            };
+            prop_assert!(slug.split('_').all(is_word), "{}", slug);
+            prop_assert_eq!(slugify(&slug), slug);
+        }
     }
 
     #[test]

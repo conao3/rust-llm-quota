@@ -111,8 +111,8 @@ Environment Variables:
     /// Fetch usage quotas across all discovered or specified CLI binaries in parallel
     #[command(name = "list-usages")]
     ListUsages {
-        /// Filter discovered binaries by provider
-        #[arg(long, num_args = 1.., value_enum)]
+        /// Filter discovered binaries by provider (cannot be combined with `--binaries`)
+        #[arg(long, num_args = 1.., value_enum, conflicts_with = "binaries")]
         providers: Vec<Provider>,
         /// Explicit binary names or `<provider>:<binary>` specs (e.g. antigravity:agt.agent001)
         #[arg(long, num_args = 1..)]
@@ -228,7 +228,7 @@ async fn run_single(provider: Provider, args: SingleUsageArgs, debug: bool) -> R
         &resolved.path,
         timeout,
         debug,
-        args.include_raw || !args.no_include_raw,
+        args.include_raw && !args.no_include_raw,
     )
     .await?;
     let value = to_value(report).map_err(|error| other(error.to_string()))?;
@@ -570,32 +570,42 @@ mod tests {
     }
 
     #[test]
-    fn parses_list_usages_with_multiple_providers_and_binaries() {
-        let cli = Cli::try_parse_from([
-            "llm-quota",
-            "usage",
-            "list-usages",
-            "--providers",
-            "antigravity",
-            "codex",
-            "--binaries",
-            "antigravity:agt.agent001",
-            "codex.agent001",
-            "--include-raw",
-        ])
-        .expect("should parse");
-        match cli.command {
+    fn list_usages_accepts_multiple_providers_or_binaries_but_not_both() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(["llm-quota", "usage", "list-usages"].iter().chain(args))
+        };
+        let providers_args = ["--providers", "antigravity", "codex"];
+        let binaries_args = ["--binaries", "antigravity:agt.agent001", "codex.agent001"];
+
+        match parse(&providers_args).expect("providers only").command {
             Command::Usage(UsageCommand::ListUsages {
                 providers,
                 binaries,
-                include_raw,
                 ..
             }) => {
                 assert_eq!(providers, vec![Provider::Antigravity, Provider::Codex]);
-                assert_eq!(binaries, vec!["antigravity:agt.agent001", "codex.agent001"]);
-                assert!(include_raw);
+                assert!(binaries.is_empty());
             }
             _ => panic!("unexpected command"),
+        }
+        match parse(&binaries_args).expect("binaries only").command {
+            Command::Usage(UsageCommand::ListUsages {
+                providers,
+                binaries,
+                ..
+            }) => {
+                assert!(providers.is_empty());
+                assert_eq!(binaries, vec!["antigravity:agt.agent001", "codex.agent001"]);
+            }
+            _ => panic!("unexpected command"),
+        }
+
+        for both in [
+            [providers_args, binaries_args].concat(),
+            [binaries_args, providers_args].concat(),
+        ] {
+            let error = parse(&both).err().expect("conflicting options");
+            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
         }
     }
 
@@ -611,7 +621,7 @@ mod tests {
         .expect("parse single");
         match single_on.command {
             Command::Usage(UsageCommand::GetCodexUsage(args)) => {
-                assert!(args.include_raw || !args.no_include_raw);
+                assert!(args.include_raw && !args.no_include_raw);
             }
             _ => panic!("unexpected command"),
         }
@@ -626,7 +636,7 @@ mod tests {
         .expect("parse single");
         match single_off.command {
             Command::Usage(UsageCommand::GetCodexUsage(args)) => {
-                assert!(!(args.include_raw || !args.no_include_raw));
+                assert!(!(args.include_raw && !args.no_include_raw));
             }
             _ => panic!("unexpected command"),
         }

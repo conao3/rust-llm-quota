@@ -6,7 +6,9 @@ use tokio::process::Command;
 
 use crate::error::{Result, target};
 use crate::process::{check_jsonrpc_early_error, run_json_line_exchange};
-use crate::providers::{ProviderFetchResult, UsageWindow, window_duration_label};
+use crate::providers::{
+    ProviderFetchResult, UsageWindow, slug_or_unknown, unique_period_type, window_duration_label,
+};
 use crate::time::checked_unix_seconds_to_iso8601;
 
 pub async fn fetch(
@@ -90,11 +92,11 @@ fn parse_window(prefix: Option<&str>, slot: &str, raw: &Value) -> Option<UsageWi
         .and_then(checked_unix_seconds_to_iso8601);
 
     let period_type = match prefix {
-        Some(name) => format!("{name}_{slot}_{window_minutes}m"),
+        Some(name) => format!("{}_{slot}_{window_minutes}m", slug_or_unknown(name)),
         None => format!("{slot}_{window_minutes}m"),
     };
     let label = match prefix {
-        Some(name) => format!("{name} · {duration_label}"),
+        Some(name) => format!("{name} - {duration_label}"),
         None => duration_label,
     };
 
@@ -153,8 +155,9 @@ pub fn parse_rpc_response(envelope: &Value) -> Result<ProviderFetchResult> {
                 .unwrap_or(limit_id.as_str());
             for slot in ["primary", "secondary"] {
                 if let Some(raw) = entry.get(slot)
-                    && let Some(window) = parse_window(Some(display_prefix), slot, raw)
+                    && let Some(mut window) = parse_window(Some(display_prefix), slot, raw)
                 {
+                    window.period_type = unique_period_type(&windows, window.period_type);
                     windows.push(window);
                 }
             }
@@ -244,11 +247,18 @@ mod tests {
                     },
                     "spark": {
                         "limitId": "spark",
-                        "limitName": "Spark",
+                        "limitName": "GPT-5.3 Spark",
                         "primary": {
                             "usedPercent": 5,
                             "windowDurationMins": 300,
                             "resetsAt": 1735689600.5
+                        }
+                    },
+                    "spark_v2": {
+                        "limitName": "GPT 5.3 Spark",
+                        "primary": {
+                            "usedPercent": 6,
+                            "windowDurationMins": 300
                         }
                     }
                 }
@@ -256,7 +266,7 @@ mod tests {
         });
 
         let parsed = parse_rpc_response(&sample).expect("parse should succeed");
-        assert_eq!(parsed.windows.len(), 3);
+        assert_eq!(parsed.windows.len(), 4);
         assert_eq!(parsed.windows[0].period_type, "primary_300m");
         assert_eq!(
             parsed.windows[0].resets_at.as_deref(),
@@ -264,7 +274,12 @@ mod tests {
         );
         assert_eq!(parsed.windows[1].period_type, "secondary_10080m");
         assert_eq!(parsed.windows[1].resets_at, None);
-        assert_eq!(parsed.windows[2].period_type, "Spark_primary_300m");
+        assert_eq!(parsed.windows[2].period_type, "gpt_5_3_spark_primary_300m");
+        assert_eq!(parsed.windows[2].label, "GPT-5.3 Spark - 5-hour");
+        assert_eq!(
+            parsed.windows[3].period_type,
+            "gpt_5_3_spark_primary_300m_2"
+        );
         assert_eq!(parsed.windows[2].resets_at, None);
     }
 

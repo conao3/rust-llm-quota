@@ -1,6 +1,8 @@
 #[cfg(unix)]
 use std::collections::HashSet;
+use std::env;
 use std::io;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 #[cfg(unix)]
@@ -18,6 +20,7 @@ const MAX_FRAME_BYTES: usize = 1024 * 1024;
 const MAX_STREAM_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 const MAX_IGNORED_FRAMES: usize = 4096;
 const EXIT_STATUS_GRACE: Duration = Duration::from_millis(200);
+const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
 
 #[cfg(unix)]
 static ACTIVE_PGIDS: LazyLock<Mutex<HashSet<i32>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
@@ -63,7 +66,16 @@ pub fn kill_active_process_groups() {
     }
 }
 
-fn apply_parent_death_signal(command: &mut Command) {
+/// Picks a directory outside the caller's current one, which may hold untrusted project files.
+fn safe_working_dir(temp_dir: PathBuf) -> PathBuf {
+    [temp_dir, PathBuf::from("/tmp")]
+        .into_iter()
+        .find(|dir| dir.is_absolute() && dir.is_dir())
+        .unwrap_or_else(|| Path::new("/").to_path_buf())
+}
+
+fn isolate_child(command: &mut Command) {
+    command.current_dir(safe_working_dir(env::temp_dir()));
     #[cfg(unix)]
     {
         command.process_group(0);
@@ -88,10 +100,6 @@ fn apply_parent_death_signal(command: &mut Command) {
                 Ok(())
             });
         }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = command;
     }
 }
 
@@ -192,7 +200,7 @@ pub async fn run_command_stdout(
     debug: bool,
     label: &str,
 ) -> Result<String> {
-    apply_parent_death_signal(&mut command);
+    isolate_child(&mut command);
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -336,7 +344,7 @@ pub async fn run_json_line_exchange<F>(
 where
     F: FnMut(&serde_json::Value) -> Result<bool>,
 {
-    apply_parent_death_signal(&mut command);
+    isolate_child(&mut command);
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -362,10 +370,10 @@ where
     let stderr_tracker = StderrTracker::default();
     let started = Instant::now();
 
+    let mut reader = BufReader::new(stdout);
     let mut stderr_eof = false;
     let outcome = {
         let exchange = async {
-            let mut reader = BufReader::new(stdout);
             let mut frame = Vec::new();
             let mut write_done = false;
             let mut write_error: Option<io::Error> = None;
@@ -445,6 +453,26 @@ where
     drop(stdin);
     match outcome {
         Ok(Ok((value, ignored))) => {
+            // Closing stdin asks the CLI to exit. Keep its output pipes drained while it does.
+            let grace = timeout_duration
+                .saturating_sub(started.elapsed())
+                .min(SHUTDOWN_GRACE);
+            let _ = timeout(grace, async {
+                let drain_pipes = async {
+                    let mut discard = tokio::io::sink();
+                    let _ = tokio::join!(tokio::io::copy_buf(&mut reader, &mut discard), async {
+                        if !stderr_eof {
+                            let _ = drain_stderr(&mut stderr, label, &stderr_tracker).await;
+                        }
+                    });
+                    std::future::pending::<()>().await;
+                };
+                tokio::select! {
+                    _ = guard.child.wait() => {}
+                    () = drain_pipes => {}
+                }
+            })
+            .await;
             if debug {
                 let (stderr_bytes, stderr_lines) = stderr_tracker.snapshot();
                 eprintln!(
@@ -528,6 +556,49 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::default() })]
+
+        #[test]
+        fn read_frame_splits_any_stream_after_each_newline(
+            stream in prop::collection::vec(prop_oneof![Just(b'\n'), any::<u8>()], 0..512),
+            capacity in 1usize..64,
+        ) {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("runtime");
+            let frames = runtime.block_on(async {
+                let mut reader = BufReader::with_capacity(capacity, stream.as_slice());
+                let mut frame = Vec::new();
+                let mut frames = Vec::new();
+                while read_frame(&mut reader, &mut frame, "test").await.expect("within limit") {
+                    frames.push(frame.clone());
+                }
+                frames
+            });
+            let expected: Vec<Vec<u8>> = stream
+                .split_inclusive(|byte| *byte == b'\n')
+                .map(<[u8]>::to_vec)
+                .collect();
+            prop_assert_eq!(frames, expected);
+        }
+    }
+
+    #[test]
+    fn working_dir_is_never_relative_or_missing() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        assert_eq!(safe_working_dir(temp.path().to_path_buf()), temp.path());
+        for unusable in [
+            PathBuf::new(),
+            PathBuf::from("."),
+            temp.path().join("missing"),
+        ] {
+            let chosen = safe_working_dir(unusable);
+            assert!(chosen.is_absolute() && chosen.is_dir(), "{chosen:?}");
+        }
+    }
 
     #[tokio::test]
     async fn read_frame_is_invariant_across_chunk_boundaries_and_enforces_exact_limit() {

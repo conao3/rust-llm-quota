@@ -23,6 +23,7 @@ unicode-width = "0.2"
 libc = "0.2"
 
 [dev-dependencies]
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 tempfile = "3.27.0"
 
 [profile.release]

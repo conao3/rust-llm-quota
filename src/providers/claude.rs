@@ -1,4 +1,3 @@
-use std::env;
 use std::path::Path;
 use std::time::Duration;
 
@@ -7,18 +6,8 @@ use tokio::process::Command;
 
 use crate::error::{Result, target};
 use crate::process::{check_jsonrpc_early_error, run_json_line_exchange};
-use crate::providers::{ProviderFetchResult, UsageWindow};
-
-fn select_working_dir(preferred: &Path) -> Option<&Path> {
-    if preferred.is_dir() {
-        return Some(preferred);
-    }
-    let fallback = Path::new("/tmp");
-    if fallback.is_dir() {
-        return Some(fallback);
-    }
-    None
-}
+use crate::providers::{ProviderFetchResult, UsageWindow, slug_or_unknown, unique_period_type};
+use crate::time::normalize_rfc3339;
 
 pub async fn fetch(
     binary_path: &Path,
@@ -38,10 +27,6 @@ pub async fn fetch(
             "",
         ])
         .env_remove("ELECTRON_RUN_AS_NODE");
-    let temp_dir = env::temp_dir();
-    if let Some(workdir) = select_working_dir(&temp_dir) {
-        command.current_dir(workdir);
-    }
 
     let requests = vec![
         json!({
@@ -92,19 +77,16 @@ fn push_unique(
     };
     if windows
         .iter()
-        .any(|window| window.period_type == period_type)
+        .any(|window| window.label.eq_ignore_ascii_case(&label))
     {
         return;
     }
     windows.push(UsageWindow::from_used(
-        period_type,
+        unique_period_type(windows, period_type),
         label,
         used,
         None,
-        resets_at
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string),
+        resets_at.and_then(normalize_rfc3339),
     ));
 }
 
@@ -201,8 +183,8 @@ pub fn parse_control_response(envelope: &Value) -> Result<ProviderFetchResult> {
         let before = windows.len();
         push_unique(
             &mut windows,
-            format!("seven_day_model_{}", display_name.to_ascii_lowercase()),
-            format!("Weekly · {display_name}"),
+            format!("seven_day_model_{}", slug_or_unknown(display_name)),
+            format!("Weekly - {display_name}"),
             limit.get("percent").and_then(Value::as_f64),
             limit.get("resets_at").and_then(Value::as_str),
         );
@@ -213,8 +195,8 @@ pub fn parse_control_response(envelope: &Value) -> Result<ProviderFetchResult> {
 
     if !added_scoped_limit {
         for (key, label) in [
-            ("seven_day_opus", "Weekly · Opus"),
-            ("seven_day_sonnet", "Weekly · Sonnet"),
+            ("seven_day_opus", "Weekly - Opus"),
+            ("seven_day_sonnet", "Weekly - Sonnet"),
         ] {
             if let Some(scoped) = rate_limits.get(key).and_then(Value::as_object) {
                 push_unique(
@@ -286,10 +268,63 @@ mod tests {
         assert_eq!(parsed.windows.len(), 2);
         assert_eq!(parsed.windows[0].period_type, "seven_day");
         assert_eq!(parsed.windows[0].used_percent, 32.0);
+        assert_eq!(
+            parsed.windows[0].resets_at.as_deref(),
+            Some("2026-12-05T20:00:00Z")
+        );
         assert_eq!(parsed.windows[0].remaining_percent, 68.0);
         assert_eq!(parsed.windows[1].period_type, "seven_day_model_fable");
-        assert_eq!(parsed.windows[1].label, "Weekly · Fable");
+        assert_eq!(parsed.windows[1].label, "Weekly - Fable");
         assert_eq!(parsed.windows[1].used_percent, 11.0);
+    }
+
+    #[test]
+    fn slugs_model_names_and_keeps_models_whose_slugs_collide() {
+        let scoped = |name: &str, percent: i64, resets_at: &str| {
+            json!({
+                "kind": "weekly_scoped",
+                "percent": percent,
+                "resets_at": resets_at,
+                "scope": { "model": { "display_name": name } }
+            })
+        };
+        let sample = json!({
+            "response": {
+                "subtype": "success",
+                "response": {
+                    "rate_limits_available": true,
+                    "rate_limits": {
+                        "limits": [
+                            scoped("Opus 4.5", 10, "2026-12-05T20:00:00+09:00"),
+                            scoped("opus 4.5", 20, "2026-12-05T20:00:00Z"),
+                            scoped("Opus 4-5", 30, "tomorrow"),
+                        ]
+                    }
+                }
+            }
+        });
+        let windows = parse_control_response(&sample).expect("parse").windows;
+        let summary: Vec<_> = windows
+            .iter()
+            .map(|w| {
+                (
+                    w.period_type.as_str(),
+                    w.used_percent,
+                    w.resets_at.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (
+                    "seven_day_model_opus_4_5",
+                    10.0,
+                    Some("2026-12-05T11:00:00Z")
+                ),
+                ("seven_day_model_opus_4_5_2", 30.0, None),
+            ]
+        );
     }
 
     #[test]

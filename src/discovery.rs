@@ -61,28 +61,20 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+/// Returns the `PATH` entries as written, including empty and relative ones.
 pub fn path_dirs() -> Vec<PathBuf> {
     env::var_os("PATH")
-        .map(|paths| {
-            env::split_paths(&paths)
-                .filter_map(|dir| {
-                    let dir = if dir.as_os_str().is_empty() {
-                        Path::new(".")
-                    } else {
-                        &dir
-                    };
-                    std::path::absolute(dir).ok()
-                })
-                .collect()
-        })
+        .map(|paths| env::split_paths(&paths).collect())
         .unwrap_or_default()
 }
 
+/// Finds provider binaries in absolute `dirs`. Empty and relative entries refer to the
+/// current directory, whose files must never run without being named explicitly.
 pub fn discover_in_paths(providers: &[Provider], dirs: &[PathBuf]) -> Vec<DiscoveredBinary> {
     let mut seen: HashSet<(Provider, String)> = HashSet::new();
     let mut found = Vec::new();
 
-    for dir in dirs {
+    for dir in dirs.iter().filter(|dir| dir.is_absolute()) {
         let Ok(entries) = fs::read_dir(dir) else {
             continue;
         };
@@ -129,6 +121,11 @@ pub fn discover_binaries(providers: &[Provider]) -> Vec<DiscoveredBinary> {
     discover_in_paths(providers, &path_dirs())
 }
 
+fn absolute_path(path: &Path) -> Result<PathBuf> {
+    std::path::absolute(path)
+        .map_err(|error| other(format!("cannot resolve {}: {error}", path.display())))
+}
+
 pub fn resolve_explicit_in_paths(
     provider: Provider,
     binary: &str,
@@ -152,12 +149,7 @@ pub fn resolve_explicit_in_paths(
             .and_then(|s| s.to_str())
             .unwrap_or(trimmed)
             .to_string();
-        let path = std::path::absolute(&candidate_path).map_err(|error| {
-            other(format!(
-                "cannot resolve {}: {error}",
-                candidate_path.display()
-            ))
-        })?;
+        let path = absolute_path(&candidate_path)?;
         return Ok(DiscoveredBinary {
             provider,
             name,
@@ -171,7 +163,7 @@ pub fn resolve_explicit_in_paths(
             return Ok(DiscoveredBinary {
                 provider,
                 name: trimmed.to_string(),
-                path,
+                path: absolute_path(&path)?,
             });
         }
     }
@@ -394,6 +386,28 @@ mod tests {
         assert_eq!(err.exit_code(), 255);
         assert!(err.message().contains("agy.agent001"));
         assert!(err.message().contains("agy.agent002"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_ignores_empty_and_relative_dirs_that_explicit_names_can_use() {
+        let cwd = env::current_dir().expect("current dir");
+        let temp = tempfile::tempdir_in(&cwd).expect("tempdir in current dir");
+        make_executable(temp.path(), "agy");
+        let relative = PathBuf::from(temp.path().file_name().expect("tempdir name"));
+
+        let dirs = [PathBuf::new(), PathBuf::from("."), relative];
+        assert_eq!(discover_in_paths(&Provider::ALL, &dirs), Vec::new());
+        assert_eq!(
+            resolve_single_in_paths(Provider::Antigravity, None, None, &dirs)
+                .expect_err("relative dirs are not discovered")
+                .exit_code(),
+            255
+        );
+
+        let explicit =
+            resolve_explicit_in_paths(Provider::Antigravity, "agy", &dirs).expect("explicit name");
+        assert_eq!(explicit.path, temp.path().join("agy"));
     }
 
     #[test]

@@ -6,7 +6,8 @@ use tokio::process::Command;
 
 use crate::error::{Result, target};
 use crate::process::{check_jsonrpc_early_error, run_json_line_exchange};
-use crate::providers::{ProviderFetchResult, UsageWindow};
+use crate::providers::{ProviderFetchResult, UsageWindow, slug_or_unknown};
+use crate::time::normalize_rfc3339;
 
 pub async fn fetch(
     binary_path: &Path,
@@ -91,15 +92,11 @@ pub fn parse_billing_response(envelope: &Value) -> Result<ProviderFetchResult> {
     let period_start = period
         .get("start")
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+        .and_then(normalize_rfc3339);
     let period_end = period
         .get("end")
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+        .and_then(normalize_rfc3339);
 
     let label = match period_type {
         "USAGE_PERIOD_TYPE_WEEKLY" => "Weekly",
@@ -107,7 +104,11 @@ pub fn parse_billing_response(envelope: &Value) -> Result<ProviderFetchResult> {
     };
 
     let windows = vec![UsageWindow::from_used(
-        period_type.to_string(),
+        slug_or_unknown(
+            period_type
+                .strip_prefix("USAGE_PERIOD_TYPE_")
+                .unwrap_or(period_type),
+        ),
         label.to_string(),
         used_percent,
         period_start,
@@ -135,7 +136,7 @@ mod tests {
                     "creditUsagePercent": 42.5,
                     "currentPeriod": {
                         "type": "USAGE_PERIOD_TYPE_WEEKLY",
-                        "start": "2026-11-25T00:00:00Z",
+                        "start": "2026-11-25T00:00:00.123456Z",
                         "end": "2026-12-02T00:00:00Z"
                     }
                 }
@@ -145,6 +146,7 @@ mod tests {
         let parsed = parse_billing_response(&sample).expect("parse should succeed");
         assert_eq!(parsed.plan.as_deref(), Some("SuperGrok Heavy"));
         assert_eq!(parsed.windows.len(), 1);
+        assert_eq!(parsed.windows[0].period_type, "weekly");
         assert_eq!(parsed.windows[0].label, "Weekly");
         assert_eq!(parsed.windows[0].used_percent, 42.5);
         assert_eq!(parsed.windows[0].remaining_percent, 57.5);
@@ -176,11 +178,12 @@ mod tests {
             "result": {
                 "config": {
                     "creditUsagePercent": 12.0,
-                    "currentPeriod": { "type": "USAGE_PERIOD_TYPE_MONTHLY" }
+                    "currentPeriod": { "type": "USAGE_PERIOD_TYPE_MONTHLY", "end": "soon" }
                 }
             }
         });
         let parsed = parse_billing_response(&monthly).expect("monthly grok period");
+        assert_eq!(parsed.windows[0].period_type, "monthly");
         assert_eq!(parsed.windows[0].label, "Current period");
         assert_eq!(parsed.windows[0].period_start, None);
         assert_eq!(parsed.windows[0].resets_at, None);

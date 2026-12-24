@@ -7,7 +7,10 @@ use tokio::process::Command;
 
 use crate::error::{Result, target};
 use crate::process::run_command_stdout;
-use crate::providers::{ProviderFetchResult, UsageWindow};
+use crate::providers::{
+    ProviderFetchResult, UsageWindow, slug_or_unknown, slugify, unique_period_type,
+};
+use crate::time::normalize_rfc3339;
 
 pub async fn fetch(
     binary_path: &Path,
@@ -30,34 +33,11 @@ pub async fn fetch(
     parse_usage_json(&stdout)
 }
 
-fn slugify(value: &str) -> String {
-    let mut out = String::new();
-    let mut prev_sep = false;
-    for ch in value.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-            prev_sep = false;
-        } else if !prev_sep && !out.is_empty() {
-            out.push('_');
-            prev_sep = true;
-        }
-    }
-    out.trim_end_matches('_').to_string()
-}
-
 fn family_info(group: &str) -> (String, String) {
     match group {
         "Gemini Models" => ("gemini".to_string(), "Gemini".to_string()),
         "Claude and GPT models" => ("claude_gpt".to_string(), "Claude & GPT".to_string()),
-        other => {
-            let slug = slugify(other);
-            let family_slug = if slug.is_empty() {
-                "unknown".to_string()
-            } else {
-                slug
-            };
-            (family_slug, other.to_string())
-        }
+        other => (slug_or_unknown(other), other.to_string()),
     }
 }
 
@@ -162,19 +142,19 @@ pub fn parse_usage_json(stdout: &str) -> Result<ProviderFetchResult> {
             };
 
             let resets_at = non_empty_str(bucket, "reset_time")
-                .filter(|reset| *reset != "1970-01-01T00:00:00Z")
-                .map(str::to_string);
+                .and_then(normalize_rfc3339)
+                .filter(|reset| reset != "1970-01-01T00:00:00Z");
 
             let period_type = format!("{family_slug}_{window_slug}");
-            let label = format!("{family_label} · {window_short}");
+            let label = format!("{family_label} - {window_short}");
             let remaining_percent = remaining_fraction * 100.0;
 
             if let Some(existing) = windows
                 .iter_mut()
-                .find(|w: &&mut UsageWindow| w.period_type == period_type)
+                .find(|w: &&mut UsageWindow| w.label == label)
             {
                 *existing = UsageWindow::from_remaining(
-                    period_type,
+                    existing.period_type.clone(),
                     label,
                     remaining_percent,
                     None,
@@ -182,7 +162,7 @@ pub fn parse_usage_json(stdout: &str) -> Result<ProviderFetchResult> {
                 );
             } else {
                 windows.push(UsageWindow::from_remaining(
-                    period_type,
+                    unique_period_type(&windows, period_type),
                     label,
                     remaining_percent,
                     None,
@@ -269,7 +249,7 @@ mod tests {
         assert_eq!(parsed.plan, None);
         assert_eq!(parsed.windows.len(), 4);
         assert_eq!(parsed.windows[0].period_type, "gemini_weekly");
-        assert_eq!(parsed.windows[0].label, "Gemini · Weekly");
+        assert_eq!(parsed.windows[0].label, "Gemini - Weekly");
         assert_eq!(parsed.windows[0].remaining_percent, 85.96);
         assert_eq!(parsed.windows[0].used_percent, 14.04);
         assert_eq!(
@@ -277,11 +257,11 @@ mod tests {
             Some("2026-12-08T06:04:58Z")
         );
         assert_eq!(parsed.windows[1].period_type, "gemini_5h");
-        assert_eq!(parsed.windows[1].label, "Gemini · 5-hour");
+        assert_eq!(parsed.windows[1].label, "Gemini - 5-hour");
         assert_eq!(parsed.windows[1].remaining_percent, 99.87);
         assert_eq!(parsed.windows[1].used_percent, 0.13);
         assert_eq!(parsed.windows[2].period_type, "claude_gpt_weekly");
-        assert_eq!(parsed.windows[2].label, "Claude & GPT · Weekly");
+        assert_eq!(parsed.windows[2].label, "Claude & GPT - Weekly");
         assert_eq!(parsed.windows[2].used_percent, 0.0);
         assert_eq!(parsed.windows[2].remaining_percent, 100.0);
         assert_eq!(parsed.windows[2].resets_at, None);
@@ -353,6 +333,16 @@ mod tests {
                                     "remaining_fraction": 0.6
                                 }
                             ]
+                        },
+                        {
+                            "name": "\u{2606}\u{2605}",
+                            "buckets": [
+                                {
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.7,
+                                    "reset_time": "1970-01-01T09:00:00.5+09:00"
+                                }
+                            ]
                         }
                     ]
                 }
@@ -360,7 +350,10 @@ mod tests {
         })
         .to_string();
         let parsed = parse_usage_json(&sample).expect("parse should succeed");
+        assert_eq!(parsed.windows.len(), 2);
         assert_eq!(parsed.windows[0].period_type, "unknown_weekly");
+        assert_eq!(parsed.windows[1].period_type, "unknown_weekly_2");
+        assert_eq!(parsed.windows[1].resets_at, None);
     }
 
     #[test]

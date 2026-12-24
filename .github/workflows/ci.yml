@@ -89,6 +89,31 @@ jobs:
       - run: cargo check --locked --all-features
       - run: cargo test --locked --all-features
 
+  nix:
+    name: Nix
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    needs: [fmt-check]
+    env:
+      NIX_VERSION: 2.35.4
+      NIX_INSTALL_SHA256: 118c3dfa04bdc946b3f577365b9a295607142c9b920e2c07b184e266d62b1ee1
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Install Nix
+        run: |
+          installer="$RUNNER_TEMP/install-nix"
+          curl --proto '=https' --tlsv1.2 -sSfL -o "$installer" "https://releases.nixos.org/nix/nix-$NIX_VERSION/install"
+          echo "$NIX_INSTALL_SHA256  $installer" | sha256sum --check
+          printf 'experimental-features = nix-command flakes\n' > "$RUNNER_TEMP/nix.conf"
+          sh "$installer" --daemon --yes --no-channel-add --nix-extra-conf-file "$RUNNER_TEMP/nix.conf"
+          echo /nix/var/nix/profiles/default/bin >> "$GITHUB_PATH"
+      - name: Check the flake
+        run: nix flake check --no-update-lock-file --print-build-logs
+      - name: Run checks in the devShell
+        run: nix develop --no-update-lock-file --command make check
+      - name: Verify the package
+        run: ./scripts/verify-package.sh
+
   coverage:
     name: Code Coverage
     runs-on: ubuntu-latest
