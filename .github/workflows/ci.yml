@@ -86,7 +86,6 @@ jobs:
             ${{ runner.os }}-${{ matrix.toolchain }}-${{ hashFiles('rust-toolchain.toml') }}-cargo-test-
             ${{ runner.os }}-${{ matrix.toolchain }}-${{ hashFiles('rust-toolchain.toml') }}-cargo-
             ${{ runner.os }}-cargo-
-      - run: cargo check --locked --all-features
       - run: cargo test --locked --all-features
 
   nix:
@@ -119,6 +118,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     needs: [test]
+    env:
+      CARGO_LLVM_COV_VERSION: 0.9.4
     steps:
       - uses: actions/checkout@v7.0.1
       - name: Install the Rust toolchain
@@ -129,12 +130,15 @@ jobs:
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
+            ~/.cargo/bin/cargo-llvm-cov
+            ~/.cargo/.crates.toml
+            ~/.cargo/.crates2.json
             target/
-          key: ${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-cargo-coverage-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-cargo-coverage-llvm-cov-${{ env.CARGO_LLVM_COV_VERSION }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-cargo-coverage-
             ${{ runner.os }}-cargo-
-      - run: cargo install cargo-llvm-cov --version 0.9.4 --locked
+      - run: cargo install cargo-llvm-cov --version "$CARGO_LLVM_COV_VERSION" --locked
       - run: cargo llvm-cov --locked --all-features --lcov --output-path lcov.info
       - uses: actions/upload-artifact@v7.0.2
         with:

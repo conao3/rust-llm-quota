@@ -152,6 +152,8 @@ pub fn parse_rpc_response(envelope: &Value) -> Result<ProviderFetchResult> {
             let display_prefix = entry
                 .get("limitName")
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
                 .unwrap_or(limit_id.as_str());
             for slot in ["primary", "secondary"] {
                 if let Some(raw) = entry.get(slot)
@@ -281,6 +283,17 @@ mod tests {
             "gpt_5_3_spark_primary_300m_2"
         );
         assert_eq!(parsed.windows[2].resets_at, None);
+    }
+
+    #[test]
+    fn blank_limit_name_falls_back_to_the_limit_id() {
+        let window = json!({"usedPercent": 1, "windowDurationMins": 300});
+        let sample = json!({"result": {"rateLimits": {}, "rateLimitsByLimitId": {
+            "spark": {"limitName": " ", "primary": window},
+        }}});
+        let parsed = parse_rpc_response(&sample).expect("parse should succeed");
+        assert_eq!(parsed.windows[0].label, "spark - 5-hour");
+        assert_eq!(parsed.windows[0].period_type, "spark_primary_300m");
     }
 
     #[test]

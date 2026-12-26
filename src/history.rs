@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use serde::Deserialize;
@@ -22,8 +22,16 @@ struct Snapshot {
     resets_at: Option<String>,
 }
 
-fn io_error(error: std::io::Error) -> Error {
+fn io_error(error: io::Error) -> Error {
     other(format!("history I/O error: {error}"))
+}
+
+fn ends_mid_line(path: &Path) -> io::Result<bool> {
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::End(-1))?;
+    let mut last = [0];
+    file.read_exact(&mut last)?;
+    Ok(last != *b"\n")
 }
 
 pub fn append(path: &Path, report: &Value) -> Result<()> {
@@ -49,10 +57,13 @@ pub fn append(path: &Path, report: &Value) -> Result<()> {
     options.create(true).append(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options
-        .open(path)
-        .and_then(|mut file| file.write_all(&bytes))
-        .map_err(io_error)
+    let mut file = options.open(path).map_err(io_error)?;
+    // A ledger that cannot be probed (empty, write-only or not seekable) is appended to as is.
+    let is_file = file.metadata().is_ok_and(|metadata| metadata.is_file());
+    if is_file && ends_mid_line(path).unwrap_or(false) {
+        bytes.insert(0, b'\n');
+    }
+    file.write_all(&bytes).map_err(io_error)
 }
 
 #[derive(Default)]

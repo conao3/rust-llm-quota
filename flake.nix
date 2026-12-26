@@ -64,7 +64,10 @@
               rust-overlay.overlays.default
             ];
           };
-          rustToolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
+          # The minimal profile leaves out rust-docs, which no build or check uses.
+          rustToolchain = pkgs.rust-bin.fromRustupToolchain (
+            (fromTOML (builtins.readFile ./rust-toolchain.toml)).toolchain // { profile = "minimal"; }
+          );
           rustPlatform = pkgs.makeRustPlatform {
             cargo = rustToolchain;
             rustc = rustToolchain;

@@ -894,9 +894,9 @@ fn usage_metrics_and_invalid_history_or_thresholds() {
     assert!(out.ends_with("} 25\n# EOF\n"));
     for value in ["NaN", "101", "-1"] {
         error(
-            &sandbox.run(&["usage", "list-usages", "--fail-above", value]),
+            &sandbox.run(&["usage", "list-usages", &format!("--fail-above={value}")]),
             252,
-            "error",
+            "expected a percentage from 0 to 100",
         );
     }
     error(&sandbox.run(&["forecast"]), 252, "requires --history");
@@ -905,15 +905,78 @@ fn usage_metrics_and_invalid_history_or_thresholds() {
         252,
         "window-hours",
     );
-    error(
-        &sandbox.run(&["usage", "list-usages", "--history", "."]),
-        255,
-        "history I/O",
-    );
+    let unrecorded = sandbox.run(&["usage", "list-usages", "--history", ".", "--fail-above=24"]);
+    error(&unrecorded, 255, "history I/O");
+    assert_eq!(json(&unrecorded, 255)["Results"][0]["Status"], "ok");
     fs::write(sandbox.root.path().join("bad"), "FAKE_PRIVATE\n").unwrap();
     error(
         &sandbox.run(&["forecast", "--history", "bad"]),
         255,
         "line 1",
     );
+}
+
+#[test]
+fn closed_stderr_keeps_the_report_and_exit_code() {
+    let sandbox = Sandbox::new();
+    sandbox.stub("agy", &format!("printf '%s\\n' '{USAGE_JSON}'"));
+    sandbox.stub(
+        "codex",
+        r#"IFS= read -r init && IFS= read -r ready && IFS= read -r req || exit 9
+printf '%s\n' '{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":30,"windowDurationMins":300}}}}'"#,
+    );
+    let run = |args: &[&str]| {
+        let (reader, writer) = std::io::pipe().expect("create pipe");
+        drop(reader);
+        Command::new(env!("CARGO_BIN_EXE_llm-quota"))
+            .env_clear()
+            .env("PATH", sandbox.root.path())
+            .args(args)
+            .stderr(writer)
+            .output()
+            .expect("run llm-quota")
+    };
+    let batch = json(&run(&["--debug", "usage", "list-usages"]), 0);
+    assert_eq!(batch["Results"][0]["Status"], "ok");
+    assert_eq!(batch["Results"][1]["Status"], "ok");
+    let single = run(&["--debug", "usage", "get-antigravity-usage"]);
+    assert_eq!(json(&single, 0)["Binary"], "agy");
+    assert_eq!(run(&["forecast"]).status.code(), Some(252));
+    assert_eq!(
+        run(&["usage", "bogus", "file:///missing"]).status.code(),
+        Some(252)
+    );
+}
+
+#[test]
+fn empty_history_variable_is_unset_and_append_repairs_a_missing_final_newline() {
+    let sandbox = Sandbox::new();
+    sandbox.stub("agy", &format!("printf '%s\\n' '{USAGE_JSON}'"));
+    let run_with_empty_history = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_llm-quota"))
+            .env_clear()
+            .env("PATH", sandbox.root.path())
+            .env("LLM_QUOTA_HISTORY", "")
+            .args(args)
+            .output()
+            .expect("run llm-quota")
+    };
+    json(&run_with_empty_history(&["usage", "list-usages"]), 0);
+    error(
+        &run_with_empty_history(&["forecast"]),
+        252,
+        "requires --history",
+    );
+
+    let path = sandbox.root.path().join("ledger");
+    let record = ["usage", "list-usages", "--history", "ledger"];
+    json(&sandbox.run(&record), 0);
+    let first = fs::read_to_string(&path).unwrap();
+    fs::write(&path, first.trim_end()).unwrap();
+    json(&sandbox.run(&record), 0);
+    json(&sandbox.run(&record), 0);
+    let contents = fs::read_to_string(&path).unwrap();
+    assert!(contents.starts_with(&first));
+    assert_eq!(contents.lines().count(), 3);
+    json(&sandbox.run(&["forecast", "--history", "ledger"]), 0);
 }

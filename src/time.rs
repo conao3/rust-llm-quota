@@ -27,24 +27,10 @@ pub fn checked_unix_seconds_to_iso8601(secs: i64) -> Option<String> {
     ))
 }
 
+/// Formats `secs`, clamped to the years 0 through 9999.
 pub fn unix_seconds_to_iso8601(secs: i64) -> String {
-    if let Some(formatted) = checked_unix_seconds_to_iso8601(secs) {
-        return formatted;
-    }
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
-    let hour = rem / 3_600;
-    let minute = (rem % 3_600) / 60;
-    let second = rem % 60;
-    let (year, month, day) = civil_from_days(days).unwrap_or((9999, 12, 31));
-    if year < 0 {
-        format!(
-            "-{:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z",
-            year.unsigned_abs()
-        )
-    } else {
-        format!("+{year:05}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
-    }
+    checked_unix_seconds_to_iso8601(secs.clamp(MIN_FOUR_DIGIT_YEAR_SECS, MAX_FOUR_DIGIT_YEAR_SECS))
+        .unwrap_or_default()
 }
 
 /// Converts an RFC 3339 timestamp with any offset and fraction to `YYYY-MM-DDTHH:MM:SSZ`.
@@ -222,7 +208,6 @@ mod tests {
         );
         assert_eq!(checked_unix_seconds_to_iso8601(253_402_300_800), None);
         assert_eq!(civil_from_days(i64::MAX), None);
-        assert!(unix_seconds_to_iso8601(-62_167_219_201).starts_with("-0001-"));
         assert_eq!(unix_seconds_to_iso8601(-1), "1969-12-31T23:59:59Z");
         assert_eq!(unix_seconds_to_iso8601(86_399), "1970-01-01T23:59:59Z");
         assert_eq!(unix_seconds_to_iso8601(86_400), "1970-01-02T00:00:00Z");

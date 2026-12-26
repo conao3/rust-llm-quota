@@ -5,16 +5,18 @@
 ## Architecture
 
 - CLI grammar follows the AWS CLI style (`clap` derive + `src/grammar.rs` + `src/output.rs`): `llm-quota [global options] <command> <subcommand> [--parameter value ...]`, with symmetric boolean flags (`--include-raw` / `--no-include-raw`, `--strict` / `--no-strict`) and trailing `help` support at every command level.
-- Output keys use PascalCase JSON (`--output json|text|table`, default `json`). `text` and `table` renderers sanitize terminal control sequences and keep table borders closed. `Raw` holds the provider payload verbatim, without key conversion, and is omitted unless `--include-raw` is given.
+- Output keys use PascalCase JSON (`--output json|text|table|prometheus`, default `json`). `text` and `table` renderers sanitize terminal control sequences and keep table borders closed. `Raw` holds the provider payload verbatim, without key conversion, and is omitted unless `--include-raw` is given.
 - `text` output has fixed columns: `src/output.rs` fills absent optional fields of the report, `Results`, and `Windows` with `None`. JSON output omits those fields.
+- `forecast` reads the JSON Lines ledger that `usage` commands append to when `--history` or `LLM_QUOTA_HISTORY` is set (`src/history.rs`). `--output prometheus` works only with `usage` and `forecast`.
 - `UsageWindow` fields are normalized for every provider: `PeriodType` is a unique lowercase ASCII slug (`slug_or_unknown`, `unique_period_type`), `Label` joins its parts with ` - `, and `PeriodStart` / `ResetsAt` are RFC 3339 UTC seconds (`normalize_rfc3339`), or absent when the provider value is invalid.
 - `usage list-usages` rejects `--providers` together with `--binaries` (`252`).
 - Automatic discovery skips empty and relative `PATH` entries; explicitly named binaries still resolve through them.
 - Exit codes:
   - `0`: success
+  - `1`: usage threshold exceeded (`--fail-above`, `--exit-code`), only when the command would otherwise exit `0`
   - `252`: parameter or grammar error
   - `254`: target CLI, timeout, or protocol error
-  - `255`: local failure (such as missing binary or unreadable environment override)
+  - `255`: local failure (such as missing binary, unreadable environment override, or history I/O error; a failed history write still prints the report first)
   - `usage list-usages` exits `0` by default when at least one explicit target resolves (or when discovery finds zero or more targets), and `255` if every explicit `--binaries` target fails resolution. With `--strict`, it prints the full report first and exits `255` when no targets match or any local failure (`255`) occurred, `254` when only provider failures (`254`) occurred, and `0` when all targets succeed.
 - Diagnostics privacy policy: `--debug` prints only resolved binary paths and numeric subprocess metadata (`exit`, `stdout_bytes`, `stderr_bytes`, `stderr_lines`, and skipped frame counts) to `stderr`. Never print raw provider `stdout`, `stderr` text, or protocol error bodies in diagnostics or error messages.
 - Provider adapters (`src/providers/`):

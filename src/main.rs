@@ -245,7 +245,8 @@ async fn run_single(provider: Provider, args: SingleUsageArgs, debug: bool) -> R
     let timeout = validate_timeout(args.timeout_secs)?;
     let resolved = resolve_single_binary(provider, args.binary.as_deref())?;
     if debug {
-        eprintln!(
+        let _ = writeln!(
+            io::stderr(),
             "[debug] resolved provider={} binary={} path={}",
             resolved.provider,
             resolved.name,
@@ -346,7 +347,8 @@ async fn run_list_usages(
     let mut task_meta = HashMap::with_capacity(targets.len());
     for (index, target) in targets {
         if debug {
-            eprintln!(
+            let _ = writeln!(
+                io::stderr(),
                 "[debug] resolved provider={} binary={} path={}",
                 target.provider,
                 target.name,
@@ -423,11 +425,13 @@ fn parse_percent(input: &str) -> std::result::Result<f64, String> {
         .ok_or_else(|| "expected a percentage from 0 to 100".into())
 }
 
-async fn dispatch(mut cli: Cli) -> Result<(&'static str, Response)> {
-    let path = cli
-        .history
-        .take()
-        .or_else(|| std::env::var_os("LLM_QUOTA_HISTORY").map(PathBuf::from));
+/// The last element is the outcome of recording history, which must not discard the report.
+async fn dispatch(mut cli: Cli) -> Result<(&'static str, Response, Result<()>)> {
+    let path = cli.history.take().or_else(|| {
+        std::env::var_os("LLM_QUOTA_HISTORY")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    });
     let record = matches!(cli.command, Command::Usage(_));
     let threshold = cli.fail_above;
     let gate = !cli.no_exit_code && (cli.exit_code || threshold.is_some());
@@ -439,9 +443,10 @@ async fn dispatch(mut cli: Cli) -> Result<(&'static str, Response)> {
         ));
     }
     let (title, mut response) = execute(cli, path.as_deref()).await?;
-    if record && let Some(path) = path {
-        history::append(&path, &response.value)?;
-    }
+    let recorded = match path {
+        Some(path) if record => history::append(&path, &response.value),
+        _ => Ok(()),
+    };
     if gate
         && response.exit_code == 0
         && output::windows(&response.value).any(|(_, w)| {
@@ -452,7 +457,7 @@ async fn dispatch(mut cli: Cli) -> Result<(&'static str, Response)> {
     {
         response.exit_code = 1;
     }
-    Ok((title, response))
+    Ok((title, response, recorded))
 }
 
 async fn execute(cli: Cli, path: Option<&Path>) -> Result<(&'static str, Response)> {
@@ -555,7 +560,7 @@ async fn run() -> i32 {
     let argv = match grammar::prepare(&Cli::command(), std::env::args_os().collect()) {
         Ok(argv) => argv,
         Err(error) => {
-            eprintln!("error: {error}");
+            let _ = writeln!(io::stderr(), "error: {error}");
             return error.exit_code();
         }
     };
@@ -583,30 +588,34 @@ async fn run() -> i32 {
     };
 
     let outcome = match dispatched {
-        Ok((title, response)) => {
+        Ok((title, response, recorded)) => {
             let exit_code = response.exit_code;
-            output::render(title, response, format).map(|rendered| (rendered, exit_code))
+            output::render(title, response, format).map(|rendered| (rendered, exit_code, recorded))
         }
         Err(error) => Err(error),
     };
 
     match outcome {
-        Ok((rendered, exit_code)) => {
+        Ok((rendered, mut exit_code, recorded)) => {
             let mut stdout = io::stdout().lock();
-            if let Err(error) = stdout
+            let written = stdout
                 .write_all(rendered.as_bytes())
-                .and_then(|()| stdout.flush())
-            {
+                .and_then(|()| stdout.flush());
+            if let Err(error) = recorded {
+                let _ = writeln!(io::stderr(), "error: {error}");
+                exit_code = error.exit_code();
+            }
+            if let Err(error) = written {
                 if error.kind() == io::ErrorKind::BrokenPipe {
                     return exit_code;
                 }
-                eprintln!("error: failed writing output: {error}");
+                let _ = writeln!(io::stderr(), "error: failed writing output: {error}");
                 return 255;
             }
             exit_code
         }
         Err(error) => {
-            eprintln!("error: {error}");
+            let _ = writeln!(io::stderr(), "error: {error}");
             error.exit_code()
         }
     }

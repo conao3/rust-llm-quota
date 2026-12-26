@@ -1,7 +1,7 @@
 #[cfg(unix)]
 use std::collections::HashSet;
 use std::env;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -265,7 +265,8 @@ pub async fn run_command_stdout(
 
     if debug {
         let (stderr_bytes, stderr_lines) = stderr_tracker.snapshot();
-        eprintln!(
+        let _ = writeln!(
+            io::stderr(),
             "[debug] {label} exit={status} stdout_bytes={} stderr_bytes={stderr_bytes} stderr_lines={stderr_lines}",
             stdout.len()
         );
@@ -475,7 +476,8 @@ where
             .await;
             if debug {
                 let (stderr_bytes, stderr_lines) = stderr_tracker.snapshot();
-                eprintln!(
+                let _ = writeln!(
+                    io::stderr(),
                     "[debug] {label} matched response; skipped {ignored} lines stderr_bytes={stderr_bytes} stderr_lines={stderr_lines}"
                 );
             }
@@ -485,7 +487,8 @@ where
         Err(_) => {
             if debug {
                 let (stderr_bytes, stderr_lines) = stderr_tracker.snapshot();
-                eprintln!(
+                let _ = writeln!(
+                    io::stderr(),
                     "[debug] {label} timed out stderr_bytes={stderr_bytes} stderr_lines={stderr_lines}"
                 );
             }
@@ -516,12 +519,18 @@ where
             if debug {
                 let (stderr_bytes, stderr_lines) = stderr_tracker.snapshot();
                 match exit_status {
-                    Some(status) => eprintln!(
-                        "[debug] {label} failed exit={status} stderr_bytes={stderr_bytes} stderr_lines={stderr_lines}"
-                    ),
-                    None => eprintln!(
-                        "[debug] {label} failed stderr_bytes={stderr_bytes} stderr_lines={stderr_lines}"
-                    ),
+                    Some(status) => {
+                        let _ = writeln!(
+                            io::stderr(),
+                            "[debug] {label} failed exit={status} stderr_bytes={stderr_bytes} stderr_lines={stderr_lines}"
+                        );
+                    }
+                    None => {
+                        let _ = writeln!(
+                            io::stderr(),
+                            "[debug] {label} failed stderr_bytes={stderr_bytes} stderr_lines={stderr_lines}"
+                        );
+                    }
                 }
             }
             guard.terminate().await;

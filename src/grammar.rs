@@ -105,69 +105,90 @@ fn prepare_with_stdin(
     raw: Vec<OsString>,
     stdin: &mut impl Read,
 ) -> Result<Vec<String>> {
-    let mut argv = Vec::with_capacity(raw.len());
+    // Each token is paired with whether its text came from a separate `file://` token.
+    let mut tokens: Vec<(String, bool)> = Vec::with_capacity(raw.len());
     let mut after_double_dash = false;
     let mut stdin_consumed = false;
     for token in raw {
         let token = token
             .into_string()
             .map_err(|token| parameter(format!("argument is not UTF-8: {token:?}")))?;
-        if argv.is_empty() || after_double_dash {
-            argv.push(token);
+        if tokens.is_empty() || after_double_dash {
+            tokens.push((token, false));
         } else if token == "--" {
             after_double_dash = true;
-            argv.push(token);
+            tokens.push((token, false));
         } else {
-            argv.push(expand_file_value(&token, &mut stdin_consumed, stdin)?);
+            let from_file = token.starts_with("file://");
+            let expanded = expand_file_value(&token, &mut stdin_consumed, stdin)?;
+            tokens.push((expanded, from_file));
         }
     }
 
     let mut command = root;
-    let mut path = Vec::new();
-    let mut index = 1;
-    while index < argv.len() {
-        let token = argv[index].clone();
-        if token == "--" {
+    let mut is_operation = false;
+    let mut argv = Vec::with_capacity(tokens.len());
+    let mut index = 0;
+    while let Some((token, _)) = tokens.get(index) {
+        index += 1;
+        if index > 1 && token == "--" {
+            argv.extend(tokens.drain(index - 1..).map(|(token, _)| token));
             break;
+        }
+        argv.push(token.clone());
+        if index == 1 {
+            continue;
         }
         if let Some(name) = token.strip_prefix("--") {
             if !name.contains('=')
                 && let Some(arg) = find_long(root, command, name)
             {
                 let range = value_range(arg);
-                let is_leaf_operation = !command.has_subcommands() && !path.is_empty();
+                let is_leaf_operation = !command.has_subcommands() && is_operation;
                 let mut taken = 0;
+                let mut attached = false;
                 while range.takes_values()
-                    && index + 1 < argv.len()
                     && taken < range.max_values()
-                    && !argv[index + 1].starts_with("--")
-                    && !(is_leaf_operation
-                        && taken >= range.min_values()
-                        && index + 2 == argv.len()
-                        && argv[index + 1] == "help")
-                    && (range.min_values() > 0
-                        || arg
-                            .get_possible_values()
-                            .iter()
-                            .any(|value| value.matches(&argv[index + 1], false)))
+                    && let Some((value, from_file)) = tokens.get(index)
+                    && (*from_file
+                        || !(value.starts_with("--")
+                            || is_leaf_operation
+                                && taken >= range.min_values()
+                                && index + 1 == tokens.len()
+                                && value == "help"))
                 {
+                    // clap reads a separate value that starts with `-` as an option, and an
+                    // attached value ends the occurrence, so later values repeat the option.
+                    if *from_file && value.starts_with('-') {
+                        if taken == 0 {
+                            argv.pop();
+                        }
+                        argv.push(format!("{token}={value}"));
+                        attached = true;
+                    } else {
+                        if attached {
+                            argv.push(token.clone());
+                            attached = false;
+                        }
+                        argv.push(value.clone());
+                    }
                     index += 1;
                     taken += 1;
                 }
             }
         } else if !token.starts_with('-') {
-            if let Some(subcommand) = command.find_subcommand(&token) {
+            if let Some(subcommand) = command.find_subcommand(token) {
                 command = subcommand;
-                path.push(token);
+                is_operation = true;
             } else if token == "help"
                 && !command.has_subcommands()
-                && !path.is_empty()
-                && index + 1 == argv.len()
+                && is_operation
+                && index == tokens.len()
+                && let Some(last) = argv.last_mut()
             {
-                argv[index] = "--help".to_string();
+                *last = "--help".to_string();
             }
         }
-        index += 1;
     }
     Ok(argv)
 }
@@ -350,5 +371,55 @@ mod tests {
                 "--help",
             ]
         );
+    }
+
+    #[test]
+    fn separate_paramfile_content_stays_an_option_value() {
+        use crate::{Command, UsageCommand};
+        use clap::Parser;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = |name: &str, content: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, content).expect("write paramfile");
+            format!("file://{}", path.display())
+        };
+        let flag = file("flag", "--include-raw\n");
+        let help = file("help", "help\n");
+
+        for (values, expected) in [
+            (vec!["agy", &flag], vec!["agy", "--include-raw"]),
+            (vec![&flag, "agy"], vec!["--include-raw", "agy"]),
+            (
+                vec!["a", &flag, &flag, "b", "c"],
+                vec!["a", "--include-raw", "--include-raw", "b", "c"],
+            ),
+            (vec!["a", &help], vec!["a", "help"]),
+        ] {
+            let args = [
+                &["llm-quota", "usage", "list-usages", "--binaries"],
+                &values[..],
+            ]
+            .concat();
+            let argv = run_prepare(&args, b"").expect("prepare should succeed");
+            match crate::Cli::try_parse_from(argv)
+                .expect("should parse")
+                .command
+            {
+                Command::Usage(UsageCommand::ListUsages {
+                    binaries,
+                    include_raw,
+                    ..
+                }) => {
+                    assert_eq!(binaries, expected);
+                    assert!(!include_raw);
+                }
+                _ => panic!("unexpected command"),
+            }
+        }
+
+        let args = ["llm-quota", "usage", "get-codex-usage", "--binary", &flag];
+        let argv = run_prepare(&args, b"").expect("prepare should succeed");
+        assert_eq!(argv[3..], ["--binary=--include-raw"]);
     }
 }
