@@ -1,6 +1,7 @@
 mod discovery;
 mod error;
 mod grammar;
+mod history;
 mod output;
 mod process;
 mod providers;
@@ -8,7 +9,7 @@ mod time;
 
 use std::collections::HashMap;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -42,10 +43,33 @@ struct Cli {
         long,
         global = true,
         help_heading = "Global Options",
+        visible_alias = "format",
         value_enum,
         default_value_t = OutputFormat::Json
     )]
     output: OutputFormat,
+    /// Record usage or read forecasts here (overrides LLM_QUOTA_HISTORY)
+    #[arg(long, global = true, help_heading = "Global Options")]
+    history: Option<PathBuf>,
+    /// Exit 1 after output if any used percentage exceeds this value
+    #[arg(long, global = true, value_parser = parse_percent, help_heading = "Global Options")]
+    fail_above: Option<f64>,
+    /// Exit 1 for exhausted windows (or use the --fail-above threshold)
+    #[arg(
+        long,
+        global = true,
+        overrides_with = "no_exit_code",
+        help_heading = "Global Options"
+    )]
+    exit_code: bool,
+    /// Disable threshold exits
+    #[arg(
+        long,
+        global = true,
+        overrides_with = "exit_code",
+        help_heading = "Global Options"
+    )]
+    no_exit_code: bool,
     /// Print subprocess diagnostics to stderr without provider payloads
     #[arg(long, global = true, help_heading = "Global Options")]
     debug: bool,
@@ -55,6 +79,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Forecast each recorded quota window offline as of its latest observation
+    Forecast {
+        /// Rolling lookback in hours
+        #[arg(long, default_value_t = 24, value_parser = clap::value_parser!(u32).range(1..))]
+        window_hours: u32,
+    },
     /// Inspect subscription usage quotas
     #[command(subcommand)]
     Usage(UsageCommand),
@@ -385,8 +415,56 @@ async fn run_list_usages(
     Ok(Response { value, exit_code })
 }
 
-async fn dispatch(cli: Cli) -> Result<(&'static str, Response)> {
+fn parse_percent(input: &str) -> std::result::Result<f64, String> {
+    input
+        .parse::<f64>()
+        .ok()
+        .filter(|v| (0.0..=100.0).contains(v))
+        .ok_or_else(|| "expected a percentage from 0 to 100".into())
+}
+
+async fn dispatch(mut cli: Cli) -> Result<(&'static str, Response)> {
+    let path = cli
+        .history
+        .take()
+        .or_else(|| std::env::var_os("LLM_QUOTA_HISTORY").map(PathBuf::from));
+    let record = matches!(cli.command, Command::Usage(_));
+    let threshold = cli.fail_above;
+    let gate = !cli.no_exit_code && (cli.exit_code || threshold.is_some());
+    if matches!(cli.command, Command::Provider(_))
+        && (gate || cli.output == OutputFormat::Prometheus)
+    {
+        return Err(parameter(
+            "metrics and thresholds require usage or forecast",
+        ));
+    }
+    let (title, mut response) = execute(cli, path.as_deref()).await?;
+    if record && let Some(path) = path {
+        history::append(&path, &response.value)?;
+    }
+    if gate
+        && response.exit_code == 0
+        && output::windows(&response.value).any(|(_, w)| {
+            w["UsedPercent"]
+                .as_f64()
+                .is_some_and(|used| threshold.map_or(used >= 100.0, |limit| used > limit))
+        })
+    {
+        response.exit_code = 1;
+    }
+    Ok((title, response))
+}
+
+async fn execute(cli: Cli, path: Option<&Path>) -> Result<(&'static str, Response)> {
     match cli.command {
+        Command::Forecast { window_hours } => {
+            let path =
+                path.ok_or_else(|| parameter("forecast requires --history or LLM_QUOTA_HISTORY"))?;
+            Ok((
+                "Forecast",
+                Response::success(history::forecast(path, window_hours)?),
+            ))
+        }
         Command::Provider(ProviderCommand::ListBinaries { providers }) => {
             let selected = if providers.is_empty() {
                 Provider::ALL.to_vec()

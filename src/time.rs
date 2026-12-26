@@ -50,6 +50,10 @@ pub fn unix_seconds_to_iso8601(secs: i64) -> String {
 /// Converts an RFC 3339 timestamp with any offset and fraction to `YYYY-MM-DDTHH:MM:SSZ`.
 /// Fractional seconds are truncated, and anything that is not RFC 3339 yields `None`.
 pub fn normalize_rfc3339(input: &str) -> Option<String> {
+    checked_unix_seconds_to_iso8601(unix_seconds(input)?)
+}
+
+pub fn unix_seconds(input: &str) -> Option<i64> {
     let bytes = input.trim().as_bytes();
     let number = |range: Range<usize>| -> Option<i64> {
         bytes.get(range)?.iter().try_fold(0i64, |acc, byte| {
@@ -98,9 +102,7 @@ pub fn normalize_rfc3339(input: &str) -> Option<String> {
     }
 
     let days = days_from_civil(year, month, day)?;
-    checked_unix_seconds_to_iso8601(
-        days * 86_400 + hour * 3_600 + minute * 60 + second - offset_secs,
-    )
+    Some(days * 86_400 + hour * 3_600 + minute * 60 + second - offset_secs)
 }
 
 /// Inverse of `civil_from_days` for years 0 through 9999; `None` for dates that do not exist.

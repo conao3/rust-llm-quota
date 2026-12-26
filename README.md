@@ -123,11 +123,12 @@ llm-quota usage list-usages --providers antigravity codex --strict
 
 Commands follow the AWS CLI grammar: `llm-quota [global options] <command> <subcommand> [--parameter value ...]`.
 
-- Global options: `--output json|text|table` (default `json`), `--debug`, `--version`, `--help`.
+- Global options include `--output json|text|table|prometheus` (alias `--format`, default `json`), `--debug`, `--version`, `--help`.
 - `help` works at every level: `llm-quota help`, `llm-quota usage help`, `llm-quota usage get-antigravity-usage help`.
 - Boolean flags accept symmetric `--flag` / `--no-flag` pairs with last-wins precedence (`--include-raw` / `--no-include-raw`, `--strict` / `--no-strict`).
 - Parameter files: any option value starting with `file://` reads its UTF-8 content (up to 64 KiB, stripping one trailing `\n` or `\r\n`) from that path, such as `--binary file:///path/to/spec.txt` or `--timeout-secs=file://timeout.txt`. Pass `file:///dev/stdin` to read once from inherited standard input without reopening `/dev/stdin` (safe over SSH pipes). Tokens after `--` are never expanded.
 - Subcommands:
+  - `forecast [--window-hours <n>]`
   - `provider list-binaries [--providers <provider> ...]`
   - `usage get-antigravity-usage [--binary <name-or-path>] [--timeout-secs <n>] [--include-raw | --no-include-raw]`
   - `usage get-claude-usage [--binary <name-or-path>] [--timeout-secs <n>] [--include-raw | --no-include-raw]`
@@ -162,6 +163,31 @@ Automatic discovery searches only absolute `PATH` entries. Empty and relative en
 The per-binary timeout defaults to 20 seconds and covers subprocess I/O, including writing requests and waiting for output. Batch runs cap concurrency at 8 subprocesses at a time, isolate each child in its own Unix process group, and clean up the entire process group on completion, timeout, or `SIGINT` / `SIGTERM`. After a streaming provider answers, its standard input is closed and it has up to 500 ms (within the timeout) to exit on its own before the cleanup. Every provider CLI runs in the temporary directory (`TMPDIR` when it is an existing absolute path, otherwise `/tmp`) instead of the current directory. The Antigravity JSON output is limited to 4 MiB; streaming providers enforce 1 MiB per line, 16 MiB total stream output, and at most 4,096 skipped non-matching frames, failing immediately on `initialize` or JSON-RPC parse errors.
 
 Diagnostics, including those enabled by `--debug`, report only resolved binary paths, exit statuses, byte counts, and skipped line counts on `stderr` and never echo provider `stdout`, `stderr` text, or protocol error bodies. Reports omit the `Raw` payload by default; `--include-raw` includes it.
+
+### History and forecasts
+
+Set `LLM_QUOTA_HISTORY` or pass `--history <path>` to enable recording. The flag takes precedence. Use an existing parent directory and schedule repeated usage queries to collect samples.
+
+```sh
+export LLM_QUOTA_HISTORY="$HOME/llm-quota.jsonl"
+llm-quota usage list-usages --strict --format json --fail-above 85
+llm-quota forecast --window-hours 6 --format json
+llm-quota forecast --format prometheus
+```
+
+Each successful usage window appends one JSON line with `ObservedAt`, `Provider`, `Binary`, `PeriodType`, `UsedPercent` and available `PeriodStart` and `ResetsAt` timestamps. The binary name identifies the profile, including dotted wrappers. Raw payloads and error rows stay out of the ledger. New files use mode 0600 on Unix. The ledger grows until you rotate it.
+
+`forecast` reads the ledger offline. Its JSON object contains `WindowHours` and a `Forecasts` array sorted by provider, binary and period type. Each projection is relative to that series' latest `ObservedAt`. Check this timestamp for stale data. Older out-of-order records are ignored. A decrease in usage, a change in period boundaries or crossing the reset starts a new series segment.
+
+- `BurnPercentPerHour` divides the change in used percentage points by the elapsed hours between the first and last samples within the lookback (default 24 hours). It needs two distinct timestamps.
+- `SecondsToExhaustion` assumes constant burn until 100%. It is zero at exhaustion and null for idle or unknown burn with quota remaining.
+- `SecondsToReset` measures time to the next known reset. `SafePercentPerHour` divides the remaining percentage points by the hours to reset. `ExhaustsBeforeReset` indicates whether exhaustion comes strictly earlier. Missing or expired reset times leave all three fields null.
+
+### Metrics and thresholds
+
+Usage and forecast commands accept `--format prometheus` for OpenMetrics text ending in `# EOF`. Gauges carry `provider`, `binary` and `period_type` labels. Both commands emit `llm_quota_used_percent`. Forecasts also emit `llm_quota_burn_percent_per_hour`, `llm_quota_seconds_to_exhaustion`, `llm_quota_seconds_to_reset`, `llm_quota_safe_percent_per_hour` and `llm_quota_exhausts_before_reset` (1 or 0). Unknown values are omitted.
+
+`--fail-above <pct>` accepts 0 through 100 and returns 1 after printing if any reported `UsedPercent` is strictly greater than the threshold. `--exit-code` alone checks for 100% usage. With both flags the explicit threshold applies. `--no-exit-code` disables threshold checks. Existing failure codes take precedence. Use `--strict` with `usage list-usages` to detect missing or failed targets.
 
 ## Output
 
@@ -231,6 +257,7 @@ WINDOWS	weekly	Weekly	12.5	87.5	2026-11-30T00:00:00Z	2026-12-07T00:00:00Z
 ### Exit codes
 
 - `0`: success
+- `1`: usage threshold exceeded
 - `252`: invalid command grammar or parameter
 - `254`: target CLI failed, timed out, or returned an error or unparseable response
 - `255`: binary not found or other local failure

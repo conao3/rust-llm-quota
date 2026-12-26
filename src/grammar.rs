@@ -76,10 +76,12 @@ fn expand_file_value(
 fn find_long<'a>(root: &'a Command, command: &'a Command, name: &str) -> Option<&'a Arg> {
     command
         .get_arguments()
-        .find(|arg| arg.get_long() == Some(name))
-        .or_else(|| {
-            root.get_arguments()
-                .find(|arg| arg.is_global_set() && arg.get_long() == Some(name))
+        .chain(root.get_arguments().filter(|arg| arg.is_global_set()))
+        .find(|arg| {
+            arg.get_long() == Some(name)
+                || arg
+                    .get_visible_aliases()
+                    .is_some_and(|aliases| aliases.contains(&name))
         })
 }
 

@@ -799,3 +799,121 @@ printf '%s\n' '{"type":"control_response","response":{"subtype":"success","reque
     );
     error(&bad_utf8_env, 255, "LLM_QUOTA_AGY_BIN is not valid UTF-8");
 }
+
+#[test]
+fn history_appends_only_successful_normalized_windows_and_forecast_is_read_only() {
+    let sandbox = Sandbox::new();
+    for name in ["agy.one", "agy.two"] {
+        sandbox.stub(name, &format!("printf '%s\\n' '{USAGE_JSON}'"));
+    }
+    let single = sandbox.run(&[
+        "usage",
+        "get-antigravity-usage",
+        "--binary",
+        "agy.one",
+        "--include-raw",
+        "--history",
+        "ledger",
+        "--format",
+        "json",
+        "--fail-above",
+        "25",
+    ]);
+    assert!(json(&single, 0)["Raw"].is_object());
+    let batch = sandbox.run(&[
+        "usage",
+        "list-usages",
+        "--binaries",
+        "agy.one",
+        "agy.two",
+        "agy.missing",
+        "--history",
+        "ledger",
+        "--fail-above",
+        "24.99",
+        "--strict",
+    ]);
+    assert_eq!(json(&batch, 255)["Results"][2]["Status"], "error");
+    let path = sandbox.root.path().join("ledger");
+    let contents = fs::read_to_string(&path).unwrap();
+    assert_eq!(contents.lines().count(), 3);
+    assert!(!contents.contains("FAKE_PRIVATE"));
+    assert!(!contents.contains("BinaryPath"));
+    assert!(!contents.contains("missing"));
+    let forecast = sandbox.run(&["forecast", "--history", "ledger", "--fail-above", "20"]);
+    let data = json(&forecast, 1);
+    assert_eq!(data["Forecasts"].as_array().unwrap().len(), 2);
+    assert_eq!(data["Forecasts"][0]["Binary"], "agy.one");
+    assert_eq!(data["Forecasts"][1]["Binary"], "agy.two");
+    assert_eq!(contents, fs::read_to_string(path).unwrap());
+}
+
+#[test]
+fn metrics_escape_labels_omit_unknowns_and_support_environment_history() {
+    let sandbox = Sandbox::new();
+    let path = sandbox.root.path().join("samples");
+    let mut rows = String::new();
+    for (hour, used) in [(0, 60), (1, 100)] {
+        let row = serde_json::json!({
+            "ObservedAt": format!("2026-01-01T0{hour}:00:00Z"),
+            "Provider":"claude", "Binary":"claude.a\"b\\c\nd", "PeriodType":"weekly",
+            "UsedPercent":used
+        });
+        rows.push_str(&format!("{row}\n"));
+    }
+    fs::write(&path, rows).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_llm-quota"))
+        .env_clear()
+        .env("LLM_QUOTA_HISTORY", path)
+        .args(["--format", "prometheus", "forecast", "--exit-code"])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    let out = String::from_utf8(result.stdout).unwrap();
+    assert!(out.contains("# TYPE llm_quota_used_percent gauge\n"));
+    assert!(out.contains(r#"llm_quota_burn_percent_per_hour{provider="claude",binary="claude.a\"b\\c\nd",period_type="weekly"} 40"#), "{out}");
+    assert!(!out.contains("safe_percent"));
+    assert!(out.ends_with("# EOF\n"));
+}
+
+#[test]
+fn usage_metrics_and_invalid_history_or_thresholds() {
+    let sandbox = Sandbox::new();
+    sandbox.stub("agy", &format!("printf '%s\\n' '{USAGE_JSON}'"));
+    let result = sandbox.run(&[
+        "usage",
+        "list-usages",
+        "--format",
+        "prometheus",
+        "--fail-above",
+        "24",
+    ]);
+    assert_eq!(result.status.code(), Some(1));
+    let out = String::from_utf8(result.stdout).unwrap();
+    assert!(out.contains("llm_quota_used_percent{provider=\"antigravity\",binary=\"agy\""));
+    assert!(out.ends_with("} 25\n# EOF\n"));
+    for value in ["NaN", "101", "-1"] {
+        error(
+            &sandbox.run(&["usage", "list-usages", "--fail-above", value]),
+            252,
+            "error",
+        );
+    }
+    error(&sandbox.run(&["forecast"]), 252, "requires --history");
+    error(
+        &sandbox.run(&["forecast", "--window-hours", "0"]),
+        252,
+        "window-hours",
+    );
+    error(
+        &sandbox.run(&["usage", "list-usages", "--history", "."]),
+        255,
+        "history I/O",
+    );
+    fs::write(sandbox.root.path().join("bad"), "FAKE_PRIVATE\n").unwrap();
+    error(
+        &sandbox.run(&["forecast", "--history", "bad"]),
+        255,
+        "line 1",
+    );
+}

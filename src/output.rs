@@ -7,6 +7,7 @@ use crate::error::{Result, other};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum OutputFormat {
     Json,
+    Prometheus,
     Text,
     Table,
 }
@@ -28,6 +29,7 @@ impl Response {
 pub fn render(title: &str, response: Response, format: OutputFormat) -> Result<String> {
     let value = response.value;
     Ok(match format {
+        OutputFormat::Prometheus => prometheus(&value),
         OutputFormat::Json => {
             let mut out =
                 serde_json::to_string_pretty(&value).map_err(|error| other(error.to_string()))?;
@@ -298,6 +300,70 @@ fn table(title: &str, value: &Value, out: &mut String) {
             out.push_str(&format!("+{}+\n", "-".repeat(width + 2)));
         }
     }
+}
+
+pub fn windows(report: &Value) -> impl Iterator<Item = (&Value, &Value)> {
+    let rows = |key: &str| report[key].as_array().into_iter().flatten();
+    std::iter::once(report)
+        .chain(rows("Results"))
+        .flat_map(|row| {
+            row["Windows"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(move |window| (row, window))
+        })
+        .chain(rows("Forecasts").map(|row| (row, row)))
+}
+
+fn prometheus(report: &Value) -> String {
+    use std::collections::BTreeMap;
+    use std::fmt::Write;
+
+    fn escape(value: &Value) -> String {
+        value
+            .as_str()
+            .unwrap_or_default()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n")
+    }
+
+    let mut samples = BTreeMap::new();
+    for (row, window) in windows(report) {
+        let labels = format!(
+            "provider=\"{}\",binary=\"{}\",period_type=\"{}\"",
+            escape(&row["Provider"]),
+            escape(&row["Binary"]),
+            escape(&window["PeriodType"])
+        );
+        samples.insert(labels, window);
+    }
+    let mut out = String::new();
+    for (field, name) in [
+        ("UsedPercent", "used_percent"),
+        ("BurnPercentPerHour", "burn_percent_per_hour"),
+        ("SecondsToExhaustion", "seconds_to_exhaustion"),
+        ("SecondsToReset", "seconds_to_reset"),
+        ("ExhaustsBeforeReset", "exhausts_before_reset"),
+        ("SafePercentPerHour", "safe_percent_per_hour"),
+    ] {
+        let mut header = false;
+        for (labels, window) in &samples {
+            if let Some(value) = window[field]
+                .as_f64()
+                .or_else(|| window[field].as_bool().map(f64::from))
+            {
+                if !header {
+                    writeln!(out, "# TYPE llm_quota_{name} gauge").unwrap();
+                    header = true;
+                }
+                writeln!(out, "llm_quota_{name}{{{labels}}} {value}").unwrap();
+            }
+        }
+    }
+    out.push_str("# EOF\n");
+    out
 }
 
 #[cfg(test)]
