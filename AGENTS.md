@@ -28,7 +28,7 @@
 
 ## Toolchains and Verification
 
-- `rust-toolchain.toml` pins Rust `1.100.1` (`rustfmt`, `clippy`, `llvm-tools-preview`) for both `rustup`-based workflows and the Nix flake, which reads the file through `rust-overlay`. When the channel is newer than the locked `rust-overlay`, run `nix flake update rust-overlay`.
+- `rust-toolchain.toml` pins Rust `1.101.0` (`rustfmt`, `clippy`, `llvm-tools-preview`) for both `rustup`-based workflows and the Nix flake, which reads the file through `rust-overlay`. When the channel is newer than the locked `rust-overlay`, run `nix flake update rust-overlay`.
 - `flake.nix` defines the Nix devShell (`rust-toolchain.toml` toolchain), `treefmt` formatter (`nixfmt` + `rustfmt`), `packages.default` (`fileset`-filtered source), and `checks` (`formatting`, `package`). The `nix` job in `ci.yml` runs all three commands below.
 - Unit tests use `proptest` with `failure_persistence: None` for date conversion, percentage rounding, slugs, and stream framing.
 - `release.yml` builds every target natively: `x86_64-unknown-linux-musl` with `musl-tools`, and `aarch64-unknown-linux-gnu` on `ubuntu-24.04-arm`.
